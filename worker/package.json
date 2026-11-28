@@ -1,0 +1,12 @@
+{
+  "name": "english-diary-ai-proxy",
+  "private": true,
+  "type": "module",
+  "description": "Claude APIの中継。APIキーを隠し、Supabaseの認証とレート制限をかける。",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.74.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

@@ -259,7 +259,7 @@ await page.evaluate(() => {
   window.SpeechRecognition = FakeSR;
   window.webkitSpeechRecognition = FakeSR;
   // レポート生成はAIを呼ぶのでスタブに差し替える
-  window.callGemini = async () => JSON.stringify({
+  window.callAI = async () => JSON.stringify({
     summary_jp: 'よく話せていました。',
     stats: { fluency_score: 72, variety_score: 65, accuracy_score: 80, used_vocab: ['café'] },
     good_expressions: [{ text: 'I went to a cafe', why_jp: '過去形が自然です' }],
@@ -357,13 +357,13 @@ const shortSession = await page.evaluate(async () => {
   switchTab('solo');
   await new Promise(r => setTimeout(r, 200));
   let called = false;
-  const saved = window.callGemini;
-  window.callGemini = async () => { called = true; return '{}'; };
+  const saved = window.callAI;
+  window.callAI = async () => { called = true; return '{}'; };
   soloStartSession();
   await new Promise(r => setTimeout(r, 200));
   await soloFinishSession();
   await new Promise(r => setTimeout(r, 300));
-  window.callGemini = saved;
+  window.callAI = saved;
   return { called, shown: document.querySelector('.solo-too-short') !== null };
 });
 check('短すぎるセッションはAIを呼ばない', !shortSession.called);

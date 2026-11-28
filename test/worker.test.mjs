@@ -4,10 +4,12 @@ import assert from 'node:assert/strict';
 import worker from '../worker/src/index.js';
 
 const ORIGIN = 'https://takuyoshio.github.io';
-let geminiCalls = [];
+let aiCalls = [];
 let iconCalls = [];
 let iconStatus = 200;
-let geminiReply = '{}';
+let aiReply = '{}';
+let aiStatus = 200;
+let aiStopReason = 'end_turn';
 let authOk = true;
 
 // Iconifyの応答。実物と同じ形にしてある（実機で確認済み）。
@@ -32,7 +34,7 @@ function iconBody(query) {
   return { icons, total: icons.length, limit: 64, start: 0, collections, request: { query } };
 }
 
-// fetchのスタブ。Supabaseの認証・Gemini・Iconify だけを受け止め、
+// fetchのスタブ。Supabaseの認証・Claude・Iconify だけを受け止め、
 // それ以外は本物に通す（テストでは外には出ない）。
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
@@ -47,9 +49,17 @@ globalThis.fetch = async (url, init) => {
     iconCalls.push(q);
     return new Response(JSON.stringify(iconBody(q)), { status: iconStatus });
   }
-  if (u.includes('generativelanguage')) {
-    geminiCalls.push(JSON.parse(init.body));
-    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: geminiReply }] } }] }), { status: 200 });
+  if (u.includes('api.anthropic.com')) {
+    aiCalls.push(JSON.parse(init.body));
+    if (aiStatus !== 200) {
+      return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'boom' } }),
+        { status: aiStatus, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-haiku-5-5',
+      content: [{ type: 'text', text: aiReply }],
+      stop_reason: aiStopReason, usage: { input_tokens: 10, output_tokens: 5 },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
   return realFetch(url, init);
 };
@@ -67,7 +77,7 @@ const baseEnv = () => ({
   ALLOWED_ORIGIN: ORIGIN,
   SUPABASE_URL: 'https://sb.example.com',
   SUPABASE_ANON_KEY: 'anon',
-  GEMINI_API_KEY: 'key',
+  ANTHROPIC_API_KEY: 'key',
   RATE_LIMIT: makeKV(),
 });
 
@@ -102,35 +112,35 @@ test('未認証は401', async () => {
 });
 
 test('従来の {prompt} 形式がそのまま動く', async () => {
-  geminiCalls = [];
+  aiCalls = [];
   const res = await post({ prompt: 'hello' });
   assert.equal(res.status, 200);
-  assert.deepEqual(geminiCalls[0].contents, [{ role: 'user', parts: [{ text: 'hello' }] }]);
+  assert.deepEqual(aiCalls[0].messages, [{ role: 'user', content: 'hello' }]);
 });
 
 test('maxOutputTokensが1024固定ではなくなっている', async () => {
-  geminiCalls = [];
+  aiCalls = [];
   await post({ prompt: 'hello' });
-  assert.ok(geminiCalls[0].generationConfig.maxOutputTokens > 1024,
-    `既定値が ${geminiCalls[0].generationConfig.maxOutputTokens} のまま`);
+  assert.ok(aiCalls[0].max_tokens > 1024, `既定値が ${aiCalls[0].max_tokens} のまま`);
 });
 
 test('maxOutputTokensは上限でクランプされる', async () => {
-  geminiCalls = [];
+  aiCalls = [];
   await post({ prompt: 'x', maxOutputTokens: 99999 });
-  assert.equal(geminiCalls[0].generationConfig.maxOutputTokens, 4096);
+  assert.equal(aiCalls[0].max_tokens, 4096);
 });
 
 test('マルチターンの contents を受け付ける', async () => {
-  geminiCalls = [];
+  aiCalls = [];
   const res = await post({ contents: [
     { role: 'user', parts: [{ text: 'hi' }] },
     { role: 'model', parts: [{ text: 'hello!' }] },
     { role: 'user', parts: [{ text: 'how are you' }] },
   ] });
   assert.equal(res.status, 200);
-  assert.equal(geminiCalls[0].contents.length, 3);
-  assert.equal(geminiCalls[0].contents[1].role, 'model');
+  assert.equal(aiCalls[0].messages.length, 3);
+  // Geminiの 'model' は Claude では 'assistant'
+  assert.equal(aiCalls[0].messages[1].role, 'assistant');
 });
 
 test('text以外のパートは拒否する（APIキー悪用の防止）', async () => {
@@ -138,10 +148,72 @@ test('text以外のパートは拒否する（APIキー悪用の防止）', asyn
   assert.equal(res.status, 400);
 });
 
-test('systemInstructionを渡せる', async () => {
-  geminiCalls = [];
+test('systemプロンプトを渡せる', async () => {
+  aiCalls = [];
   await post({ prompt: 'x', system: 'You are a cat.' });
-  assert.deepEqual(geminiCalls[0].systemInstruction, { parts: [{ text: 'You are a cat.' }] });
+  assert.equal(aiCalls[0].system, 'You are a cat.');
+});
+
+// ── Claude固有 ──────────────────────────────────────────────────────────
+test('既定は安いほうのモデル（tier未指定）', async () => {
+  aiCalls = [];
+  await post({ prompt: 'x' });
+  assert.equal(aiCalls[0].model, 'claude-haiku-5-5');
+  assert.equal(aiCalls[0].output_config.effort, 'low');
+});
+
+test("tier:'deep' で賢いほうのモデルに切り替わる", async () => {
+  aiCalls = [];
+  await post({ prompt: 'x', tier: 'deep' });
+  assert.equal(aiCalls[0].model, 'claude-sonnet-5-5');
+  assert.equal(aiCalls[0].output_config.effort, 'medium');
+});
+
+test('知らないtierは安いほうに倒す（課金を跳ねさせない）', async () => {
+  aiCalls = [];
+  await post({ prompt: 'x', tier: 'claude-opus-5-5' });
+  assert.equal(aiCalls[0].model, 'claude-haiku-5-5');
+});
+
+test('クライアントはモデルを直接指名できない', async () => {
+  aiCalls = [];
+  await post({ prompt: 'x', model: 'claude-opus-5-5' });
+  assert.equal(aiCalls[0].model, 'claude-haiku-5-5');
+});
+
+test('temperatureは送らない（Haiku/Sonnetが非既定値を400で弾くため）', async () => {
+  aiCalls = [];
+  await post({ prompt: 'x', temperature: 1.2 });
+  assert.equal(aiCalls[0].temperature, undefined);
+});
+
+test('schemaは構造化出力として渡る', async () => {
+  aiCalls = [];
+  const schema = { type: 'object', properties: { a: { type: 'string' } }, required: ['a'] };
+  await post({ prompt: 'x', schema });
+  assert.deepEqual(aiCalls[0].output_config.format, { type: 'json_schema', schema });
+});
+
+test('応答は { text } の形で返る', async () => {
+  aiReply = '{"corrected":"I went."}';
+  const res = await post({ prompt: 'x' });
+  assert.deepEqual(await res.json(), { text: '{"corrected":"I went."}' });
+  aiReply = '{}';
+});
+
+test('モデルが拒否したら空の200ではなく422', async () => {
+  aiStopReason = 'refusal';
+  const res = await post({ prompt: 'x' });
+  assert.equal(res.status, 422);
+  aiStopReason = 'end_turn';
+});
+
+test('上流のエラーは { error: { message } } で返す', async () => {
+  aiStatus = 400;
+  const res = await post({ prompt: 'x' });
+  assert.equal(res.status, 400);
+  assert.ok((await res.json()).error.message, 'messageが無い');
+  aiStatus = 200;
 });
 
 test('長すぎるプロンプトは413', async () => {
@@ -249,30 +321,30 @@ test('名前が完全一致する候補を優先する', async () => {
 
 test('0件の語はAIに言い換えてもらってから引き直す', async () => {
   resetIcons();
-  geminiCalls = [];
-  geminiReply = JSON.stringify({ keywords: ['hesitate'] });
+  aiCalls = [];
+  aiReply = JSON.stringify({ keywords: ['hesitate'] });
   const res = await post({ action: 'photo', words: ['reluctant'] });
   const { photos } = await res.json();
-  assert.equal(geminiCalls.length, 1, 'AIに言い換えを頼んでいない');
+  assert.equal(aiCalls.length, 1, 'AIに言い換えを頼んでいない');
   assert.deepEqual(iconCalls, ['reluctant', 'hesitate']);
   assert.equal(photos.reluctant[0].icon, 'ph:hand-palm', JSON.stringify(photos.reluctant));
-  geminiReply = '{}';
+  aiReply = '{}';
 });
 
 test('素の検索で当たる語にはAIを使わない', async () => {
   resetIcons();
-  geminiCalls = [];
+  aiCalls = [];
   await post({ action: 'photo', words: ['commute'] });
-  assert.equal(geminiCalls.length, 0);
+  assert.equal(aiCalls.length, 0);
 });
 
 test('言い換えても見つからなければ空で返す（落ちない）', async () => {
   resetIcons();
-  geminiReply = JSON.stringify({ keywords: ['nothingmatches'] });
+  aiReply = JSON.stringify({ keywords: ['nothingmatches'] });
   const res = await post({ action: 'photo', words: ['grateful'] });
   assert.equal(res.status, 200);
   assert.deepEqual((await res.json()).photos, { grateful: [] });
-  geminiReply = '{}';
+  aiReply = '{}';
 });
 
 test('アイコン検索はAIの1日80回を消費しない', async () => {
@@ -316,11 +388,11 @@ test('0件だった語もKVに覚えてAIを呼び直さない', async () => {
   resetIcons();
   const env = baseEnv();
   await env.RATE_LIMIT.put('ph:grateful', '[]');
-  geminiCalls = [];
+  aiCalls = [];
   const res = await post({ action: 'photo', words: ['grateful'] }, { env });
   assert.deepEqual((await res.json()).photos.grateful, []);
   assert.equal(iconCalls.length, 0);
-  assert.equal(geminiCalls.length, 0);
+  assert.equal(aiCalls.length, 0);
 });
 
 test('英単語以外の語は捨てる（検索プロキシにしない）', async () => {
