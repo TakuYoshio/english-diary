@@ -128,6 +128,7 @@ const TRANSLATIONS = {
     'feedback-lang': '日本語',
     'ai-corrections-label': '🔍 修正ポイント',
     'fb-good': '👍 良かった点', 'fb-improve': '📈 改善点', 'fb-vocab': '📚 調べた単語の使い方',
+    'fb-unused': '🔖 今回は使わなかった単語',
     'type-grammar': '文法', 'type-vocabulary': '語彙', 'type-naturalness': '自然さ', 'type-spelling': 'スペル',
     'quiz-typo-note': '（スペルに注意！）',
     'word-feedback-hint': '赤い単語が認識されませんでした。もう一度挑戦！',
@@ -401,6 +402,7 @@ const TRANSLATIONS = {
     'feedback-lang': 'English',
     'ai-corrections-label': '🔍 Corrections',
     'fb-good': '👍 What you did well', 'fb-improve': '📈 Improvements', 'fb-vocab': '📚 Vocabulary usage',
+    'fb-unused': '🔖 Words left out this time',
     'type-grammar': 'Grammar', 'type-vocabulary': 'Vocabulary', 'type-naturalness': 'Naturalness', 'type-spelling': 'Spelling',
     'quiz-typo-note': ' (watch the spelling!)',
     'word-feedback-hint': 'Red words were not recognized. Try again!',
@@ -563,6 +565,38 @@ const TRANSLATIONS = {
 // ── Utils ─────────────────────────────────────────────────────────────────
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// 添削文のうち「自分で調べた単語」が使われた箇所を <mark> で囲う。
+// どの文字列が該当するかはAIに返させる（used_words）。クライアント側で探すと
+// improve と調べて improving と書かれた場合に拾えないため。
+// AIの言うことは信じない: corrected に無い文字列は黙って捨てる。
+function highlightUsedWords(text, usedWords) {
+  const plain = String(text || '');
+  const words = (usedWords || []).filter(w => typeof w === 'string' && w.trim());
+  if (!words.length) return escapeHtml(plain);
+
+  // 長い語から先に場所を押さえる（短い語が長い語の一部を食わないように）
+  const ranges = [];
+  const taken = i => ranges.some(r => i < r.end && i + 1 > r.start);
+  [...words].sort((a, b) => b.length - a.length).forEach(w => {
+    const at = plain.toLowerCase().indexOf(w.toLowerCase());  // 同じ語は最初の1回だけ
+    if (at < 0) return;
+    const end = at + w.length;
+    if (ranges.some(r => at < r.end && end > r.start) || taken(at)) return;
+    ranges.push({ start: at, end });
+  });
+  if (!ranges.length) return escapeHtml(plain);
+
+  ranges.sort((a, b) => a.start - b.start);
+  let html = '';
+  let cursor = 0;
+  ranges.forEach(r => {
+    html += escapeHtml(plain.slice(cursor, r.start));
+    html += '<mark class="used-word">' + escapeHtml(plain.slice(r.start, r.end)) + '</mark>';
+    cursor = r.end;
+  });
+  return html + escapeHtml(plain.slice(cursor));
 }
 
 // Damerau-Levenshtein（隣接文字の入れ替えも距離1と数える）
@@ -1124,7 +1158,7 @@ async function autoLookupOnBlur(input, direction) {
   targetInput.placeholder = t('loading-vocab-lookup');
   try {
     const contextJp = document.getElementById('diary-jp').value.trim();
-    const res = await callGemini(buildVocabLookupPrompt(word, direction, contextJp), VOCAB_LOOKUP_SCHEMA);
+    const res = await callAI(buildVocabLookupPrompt(word, direction, contextJp), VOCAB_LOOKUP_SCHEMA);
     const data = JSON.parse(res);
     if (!targetInput.value.trim()) targetInput.value = data.translation || '';
     if (data.note && !noteEl.value.trim()) noteEl.value = data.note;
@@ -1164,7 +1198,12 @@ function goStep4() {
 // ── STEP 4 → 5 (Gemini, 高速添削 + 詳細フィードバックの並列2コール) ──────────
 const FAST_CORRECTION_SCHEMA = {
   type: 'object',
-  properties: { corrected: { type: 'string' } },
+  properties: {
+    corrected: { type: 'string' },
+    // corrected の中に実際に現れる文字列（活用後の形）。ハイライトに使う。
+    // requiredに入れない: 旧エントリや単語ゼロの回でも落ちないように。
+    used_words: { type: 'array', items: { type: 'string' } },
+  },
   required: ['corrected'],
 };
 
@@ -1197,6 +1236,15 @@ const DETAILED_FEEDBACK_SCHEMA = {
       },
     },
     vocab_usage: { type: 'string' },
+    // 調べたのに使わなかった単語と、その理由。requiredには入れない。
+    unused_words: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { word: { type: 'string' }, reason: { type: 'string' } },
+        required: ['word', 'reason'],
+      },
+    },
   },
   required: ['good_points', 'categories'],
 };
@@ -1207,12 +1255,30 @@ const SKILL_FOCUS_LABELS = {
   naturalness: 'natural, native-like expression',
 };
 
-function buildFastCorrectionPrompt(jp, en1, en2) {
+// 調べた単語の扱い。「なるべく使って」程度の指示だと、文脈に合わない語まで
+// 押し込まれて英文が不自然になる（シャドーイング教材として使えなくなる）。
+// 自然さが先、単語は同点のときだけ、と順位を明示する。
+function vocabPriorityBlock(words) {
+  if (!words.length) return '';
+  return `
+Vocabulary the student looked up (format "native word → English"): ${words.join(', ')}
+
+Follow this priority order, in this exact order:
+1. The rewrite MUST be natural English that a native speaker would actually say. This outranks everything below.
+2. ONLY when two or more phrasings are equally natural, choose the one that uses a word the student looked up.
+3. NEVER force a looked-up word in. If a word does not fit the context, leave it out — an unnatural sentence is worse than an unused word.
+4. Inflected forms count as used (go → went, improve → improving).
+
+In "used_words", list the exact substrings of your "corrected" text that came from that list (the inflected form as it appears). Empty array if none.`;
+}
+
+function buildFastCorrectionPrompt(jp, en1, words, en2) {
   return `You are an experienced native English teacher.
 
 Original diary entry (learner's native language): "${jp}"
 Student's 1st English attempt: "${en1 || '(none)'}"
 Student's 2nd English attempt: "${en2}"
+${vocabPriorityBlock(words || [])}
 
 Return ONLY the single most natural native-English rewrite of the 2nd attempt in the "corrected" field. Keep the same meaning and personal tone, keep the student's wording wherever it is already correct, and do not add information that is not in the diary. Do not include any explanation.`;
 }
@@ -1236,8 +1302,9 @@ Fill in the JSON fields as follows:
 - "good_points": exactly 2 specific things the student did well.
 - "categories": group corrections into up to 4 categories — "grammar" (tense, articles, agreement, sentence structure), "vocabulary" (word choice, collocations), "expression" (naturalness, tone, phrasing, flow), and "other" (spelling, punctuation, register, or anything not covered above). Only include a category object if there's at least one correction or a summary comment. For each category, optionally add a one-sentence "summary", and a "corrections" array where each item has "before", "after", "explanation" (one short sentence), and — ONLY for "vocabulary" — "jp" with a short Japanese translation of "after".
 - "vocab_usage": if the student looked up vocabulary, one short comment on whether they used those words correctly; otherwise an empty string.
+- "unused_words": ONLY the looked-up words that do NOT appear in your corrected version of the diary. For each, give "word" (the English word from the list) and "reason" — one short sentence on why it does not fit here (too formal for this context, a different word is more natural, the sentence does not call for it, ...). Natural English always comes first, so a word that cannot be used naturally belongs in this list rather than being forced in. Empty array if every looked-up word was used, or if the student looked none up.
 
-Be encouraging and specific. Write "good_points", every "summary", every "explanation", and "vocab_usage" in ${t('feedback-lang')}.`;
+Be encouraging and specific. Write "good_points", every "summary", every "explanation", every "reason", and "vocab_usage" in ${t('feedback-lang')}.`;
 }
 
 // 待っている間の仮表示。読み込み中だと一目で分かる灰色の帯。
@@ -1302,19 +1369,23 @@ async function goStep5() {
 
   window._correctedText = en2;
   window._lastFeedback  = null;
+  window._usedWords = [];
   window._aiCorrectionFailed = false;
   window._aiDetailFailed = false;
 
-  const fastPromise = callGemini(buildFastCorrectionPrompt(jp, en1, en2), FAST_CORRECTION_SCHEMA)
+  const fastPromise = callAI(buildFastCorrectionPrompt(jp, en1, words, en2), FAST_CORRECTION_SCHEMA)
     .then(res => {
       const data = JSON.parse(res);
       if (!data.corrected) throw new Error('empty response');
-      correctedEl.textContent = data.corrected;
+      // _correctedText は保存とTTSに使うので、常にプレーンなまま保つ
       window._correctedText = data.corrected;
+      window._usedWords = Array.isArray(data.used_words) ? data.used_words : [];
+      correctedEl.innerHTML = highlightUsedWords(data.corrected, window._usedWords);
     })
     .catch(e => {
       correctedEl.textContent = en2;
       window._correctedText = en2;
+      window._usedWords = [];
       // 添削に失敗した事実を残す。これを見ずに保存するとエラー文がDBのcorrectedに入る。
       window._aiCorrectionFailed = true;
       showToast(t('error-ai') + e.message, 'error');
@@ -1353,20 +1424,25 @@ let _aiDetailArgs = null;
 function runDetailedFeedback() {
   const { jp, en1, words, en2 } = _aiDetailArgs;
   const feedbackEl = document.getElementById('ai-feedback-text');
-  return callGemini(
+  return callAI(
     buildDetailedFeedbackPrompt(jp, en1, words, en2, currentProfile?.skill_focus || []),
     DETAILED_FEEDBACK_SCHEMA,
     60000,
-    { maxOutputTokens: 3072 }
+    // 日本語の解説がこの機能の価値なので、ここだけ賢いほうのモデルを使う
+    { maxOutputTokens: 3072, tier: 'deep' }
   ).then(res => {
     const data = JSON.parse(res);
     window._aiDetailFailed = false;
     renderFeedback(data);
     renderCategorizedFeedback(data.categories);
     window._lastFeedback = {
-      good_points: data.good_points || [],
-      categories:  data.categories  || [],
-      vocab_usage: data.vocab_usage || '',
+      good_points:  data.good_points  || [],
+      categories:   data.categories   || [],
+      vocab_usage:  data.vocab_usage  || '',
+      unused_words: data.unused_words || [],
+      // 速い添削が返したハイライト位置をここに同居させる。feedback は jsonb なので
+      // 列を増やさずに済み、履歴から開き直したときも同じ場所を光らせられる。
+      used_words:   window._usedWords || [],
     };
   }).catch(e => {
     // 速いほうの添削が通っていれば、英文は出せている。
@@ -1412,6 +1488,13 @@ function renderFeedback(data, feedbackElId = 'ai-feedback-text') {
   let html = section('fb-good', data.good_points) + section('fb-improve', data.improvements);
   if (data.vocab_usage) {
     html += `<div class="fb-section"><div class="fb-head">${t('fb-vocab')}</div><p>${escapeHtml(data.vocab_usage)}</p></div>`;
+  }
+  // 調べたのに使わなかった単語。黙って消えると「調べ損」に見えるので理由を出す。
+  const unused = (data.unused_words || []).filter(u => u && u.word && u.reason);
+  if (unused.length) {
+    html += `<div class="fb-section"><div class="fb-head">${t('fb-unused')}</div><ul class="fb-list">`
+      + unused.map(u => `<li><b>${escapeHtml(u.word)}</b> — ${escapeHtml(u.reason)}</li>`).join('')
+      + '</ul></div>';
   }
   el.innerHTML = html;
 }
@@ -1803,7 +1886,7 @@ async function maybeFetchPronunciationTips(missedTokens, ctx) {
   tipsEl.innerHTML = `<span class="loading-text">${t('loading-pron-tips')}</span>`;
   try {
     const detailed = (currentProfile?.skill_focus || []).includes('pronunciation');
-    const res = await callGemini(buildPronunciationTipsPrompt(missedTokens, detailed), PRONUNCIATION_TIPS_SCHEMA);
+    const res = await callAI(buildPronunciationTipsPrompt(missedTokens, detailed), PRONUNCIATION_TIPS_SCHEMA);
     renderPronunciationTips(JSON.parse(res).tips || [], ctx);
   } catch (e) {
     tipsEl.style.display = 'none';
@@ -2000,7 +2083,10 @@ async function openEntryDetail(id) {
   document.getElementById('detail-jp').textContent        = data.jp || '—';
   document.getElementById('detail-en1').textContent       = data.en1 || '—';
   document.getElementById('detail-en2').textContent       = data.en2 || '—';
-  document.getElementById('detail-corrected').textContent = data.corrected || '—';
+  // 編集は _modalEntryData から読むので、ここをHTMLにしても編集・保存には影響しない。
+  // 添削文を編集したあとは used_words が一致しなくなるが、見つからない語は黙って捨てる。
+  document.getElementById('detail-corrected').innerHTML =
+    highlightUsedWords(data.corrected || '—', data.feedback?.used_words);
   _modalCorrectedText = data.corrected || '';
   document.getElementById('detail-speech-result').style.display = 'none';
   document.getElementById('detail-speech-text').textContent = '';
@@ -3306,7 +3392,7 @@ async function startSituationalPractice() {
   if (!words.length) { empty.style.display='block'; area.style.display='none'; return; }
 
   try {
-    const res = await callGemini(buildSituationalPrompt(words.map(w => w.en)), SITUATIONAL_SENTENCE_SCHEMA);
+    const res = await callAI(buildSituationalPrompt(words.map(w => w.en)), SITUATIONAL_SENTENCE_SCHEMA);
     const data = JSON.parse(res);
     currentSituational = {
       scenarioJp: data.scenario_jp,
@@ -3336,7 +3422,7 @@ async function gradeSituationalAnswer(answer) {
   document.getElementById('situational-corrected').textContent = '';
   document.getElementById('situational-feedback').textContent = '';
   try {
-    const res = await callGemini(
+    const res = await callAI(
       buildSituationalGradePrompt(currentSituational.scenarioJp, currentSituational.targetWords, answer),
       SITUATIONAL_GRADE_SCHEMA
     );
@@ -3367,14 +3453,16 @@ async function applySituationalSrsUpdate(data) {
   }
 }
 
-// ── Gemini (Cloudflare Worker 経由) ─────────────────────────────────────────
+// ── Claude (Cloudflare Worker 経由) ─────────────────────────────────────────
 // opts.maxOutputTokens: 長いJSONを返させる呼び出しで指定する（Worker側で4096までクランプ）
 // opts.system / opts.contents: マルチターン会話用（Workerが両形式を受ける）
-function callGemini(prompt, schema, timeoutMs = 20000, opts = {}) {
-  // _postWorker は応答のJSONをそのまま返す（写真検索はGeminiの形で返らないため）。
-  // Geminiのテキストを取り出すのはこちらの役目。
+// opts.tier: 'fast'（既定。英文の書き直しなど）/ 'deep'（日本語の解説など）。
+//   モデル名そのものは選べない。Worker側で tier → モデルに対応づけている。
+function callAI(prompt, schema, timeoutMs = 20000, opts = {}) {
+  // _postWorker は応答のJSONをそのまま返す（写真検索はこの形で返らないため）。
+  // テキストを取り出すのはこちらの役目。
   return _postWorker({ prompt, schema, ...opts }, timeoutMs)
-    .then(data => data?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+    .then(data => data?.text || '');
 }
 
 // リトライを含めた全体の持ち時間。1回目で使い切ったのに投げ直して

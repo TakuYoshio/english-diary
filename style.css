@@ -431,6 +431,20 @@ body {
 }
 .loading-text { color: var(--text-faint); font-style: italic; font-size: 14px; }
 
+/* 自分で調べた単語が添削文で使われた箇所。
+   .ai-box の背景（--surface2 = #F8F0E7）の上に載るので、--accent-light では
+   ほぼ同化して見えなかった。下線を主、淡い地色を従にして確実に気づけるようにする。 */
+.ai-text mark.used-word {
+  background: var(--accent-light);
+  color: inherit;
+  font-weight: 600;
+  border-bottom: 2px solid var(--accent);
+  border-radius: 3px 3px 0 0;
+  padding: 1px 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
 /* ── 読み込み中のスケルトン（AI添削の待ち時間）── */
 .sk-block { display: flex; flex-direction: column; gap: 9px; padding: 2px 0; }
 .sk-line {
