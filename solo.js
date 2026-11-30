@@ -866,7 +866,7 @@ async function soloFinishSession() {
       const due = (typeof allVocab !== 'undefined' && allVocab)
         ? allVocab.filter(v => new Date(v.next_review_at || 0).getTime() <= Date.now()).slice(0, 10).map(v => v.en)
         : [];
-      const raw = await callGemini(
+      const raw = await callAI(
         buildSoloReportPrompt({
           transcript: session.transcript, minutes, spokenSeconds, wordCount,
           prompts: promptsUsed, dueWords: due,
@@ -874,7 +874,8 @@ async function soloFinishSession() {
         }),
         SOLO_REPORT_SCHEMA,
         45000,                       // 既定の20秒では長いJSONに足りない
-        { maxOutputTokens: 3072 }
+        // 日本語での講評が中身なので、日記の詳細フィードバックと同じ扱いにする
+        { maxOutputTokens: 3072, tier: 'deep' }
       );
       report = JSON.parse(raw);
       LS.set('soloReports:' + todayISO(), String(soloReportsToday() + 1));

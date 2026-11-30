@@ -1,7 +1,21 @@
 'use strict';
 
-const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent';
+import Anthropic from '@anthropic-ai/sdk';
+
 const ICONIFY_SEARCH = 'https://api.iconify.design/search';
+
+// ── モデル ──────────────────────────────────────────────────────────────
+// クライアントにモデル名そのものは選ばせない。用途（tier）だけ受け取って
+// ここで対応づける。モデルを指名できると、任意に高いモデルを呼ばれて
+// 課金が跳ねる（Claude APIは完全従量課金で無料枠が無い）。
+const MODELS = {
+  fast: 'claude-haiku-5-5',    // 英文の書き直し。待たされるので速さ優先
+  deep: 'claude-sonnet-5-5',   // 日本語の解説。ニュアンスと指示忠実性が要る
+};
+// Haiku 5.5 は thinking が既定でオン。速い添削は低くしないと待ち時間が伸びる。
+const EFFORT = { fast: 'low', deep: 'medium' };
+const DEFAULT_TIER = 'fast';
+const tierOf = (v) => (v === 'deep' ? 'deep' : DEFAULT_TIER);
 
 // ── 上限値 ────────────────────────────────────────────────────────────────
 // 1リクエストあたり
@@ -10,9 +24,9 @@ const MAX_TEXT_CHARS = 60000;       // プロンプト（全ターン合計）�
 const MAX_TURNS = 40;               // マルチターン会話の往復数
 const MAX_OUTPUT_TOKENS_CAP = 4096;
 const DEFAULT_OUTPUT_TOKENS = 2048;
-// Gemini への1回あたりの待ち時間。これが無いとブラウザが諦めたあとも
-// Workerが待ち続け、レート制限だけを無駄に消費する。
-const GEMINI_TIMEOUT_MS = 45000;
+// モデルへの1回あたりの待ち時間。これが無いとブラウザが諦めたあとも
+// Workerが待ち続け、利用枠と実費だけを無駄に消費する。
+const AI_TIMEOUT_MS = 45000;
 
 // 1ユーザーあたり（Gemini無料枠を1人で使い切れないようにする）
 const DAILY_LIMIT = 80;
@@ -241,35 +255,23 @@ const ICON_HINT_SCHEMA = {
 };
 
 async function iconKeywordHints(env, word) {
-  if (!env.GEMINI_API_KEY) return [];
+  if (!env.ANTHROPIC_API_KEY) return [];
   const prompt = `The English word "${word}" needs a simple pictogram for a vocabulary flashcard.`
     + ' Reply with 1-3 concrete, common icon keywords that an icon library would actually have'
     + ' and that visually suggest this word\'s meaning.'
     + ' Use single lowercase English words or short hyphenated terms (e.g. "hesitate", "question-mark", "handshake").'
     + ' Prefer objects, gestures and simple scenes over abstract nouns.';
-  let res;
+  // 語ごとにKVへ入れるので同じ語では1回しか呼ばない。軽い用途なので fast で十分。
+  const result = await callClaude(env, {
+    messages: [{ role: 'user', content: prompt }],
+    system: null,
+    schema: ICON_HINT_SCHEMA,
+    maxTokens: 128,
+    tier: 'fast',
+  });
+  if (!result.ok) return [];
   try {
-    res = await fetch(`${GEMINI_URL}?key=${env.GEMINI_API_KEY}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.2,
-          maxOutputTokens: 128,
-          responseMimeType: 'application/json',
-          responseSchema: ICON_HINT_SCHEMA,
-        },
-      }),
-    });
-  } catch {
-    return [];
-  }
-  if (!res.ok) return [];
-  try {
-    const data = await res.json();
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const parsed = JSON.parse(text);
+    const parsed = JSON.parse(result.text);
     return (Array.isArray(parsed.keywords) ? parsed.keywords : [])
       .map(normalizePhotoWord)
       .filter(Boolean)
@@ -365,6 +367,59 @@ function totalChars(contents) {
   );
 }
 
+// Gemini形式の contents（role: user|model / parts[].text）を Claude の
+// messages に直す。ワイヤ形式はクライアントと共有しているので変えない。
+function toClaudeMessages(contents) {
+  return contents.map((turn) => ({
+    role: turn.role === 'model' ? 'assistant' : 'user',
+    content: turn.parts.map((part) => part.text).join(''),
+  }));
+}
+
+// Claudeを1回呼ぶ。失敗はthrowせず { ok, status, text, message } で返す。
+async function callClaude(env, { messages, system, schema, maxTokens, tier }) {
+  const client = new Anthropic({
+    apiKey: env.ANTHROPIC_API_KEY,
+    timeout: AI_TIMEOUT_MS,
+    // SDKが429と5xxを自動で再試行する。従来の手書きループはこれに任せる。
+    maxRetries: 1,
+  });
+
+  const req = {
+    model: MODELS[tier],
+    max_tokens: maxTokens,
+    messages,
+    // temperature は送らない。Haiku 5.5 / Sonnet 5.5 は非既定値を400で弾く。
+    // 深さの調整は effort で行う。
+    output_config: { effort: EFFORT[tier] },
+  };
+  if (system) req.system = system;
+  if (schema) req.output_config.format = { type: 'json_schema', schema };
+
+  try {
+    const res = await client.messages.create(req);
+    const text = res.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('');
+    // 安全分類による拒否。中身が空のまま200を返すとクライアント側で
+    // 「empty response」になって原因が分からなくなる。
+    if (res.stop_reason === 'refusal') {
+      return { ok: false, status: 422, message: 'The model declined this request' };
+    }
+    return { ok: true, text, usage: res.usage };
+  } catch (e) {
+    if (e instanceof Anthropic.APIError) {
+      // 529（overloaded）は 5xx と同じ扱いでよい。クライアントの分岐に乗る。
+      return { ok: false, status: e.status || 502, message: e.message };
+    }
+    if (e && e.name === 'AbortError') {
+      return { ok: false, status: 504, message: 'The model timed out' };
+    }
+    return { ok: false, status: 502, message: String((e && e.message) || e) };
+  }
+}
+
 const clamp = (v, lo, hi, fallback) => {
   const n = Number(v);
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
@@ -417,56 +472,27 @@ export default {
       return fail(`Prompt too long (max ${MAX_TEXT_CHARS} characters)`, 413, cors);
     }
 
-    const generationConfig = {
-      temperature: clamp(payload.temperature, 0, 1.5, 0.3),
+    const result = await callClaude(env, {
+      messages: toClaudeMessages(contents),
+      system: typeof payload.system === 'string' && payload.system.trim() ? payload.system : null,
+      schema: payload.schema || null,
       // 以前は1024固定だった。詳細フィードバックのような長いJSONは途中で
       // 切れてJSON.parseが失敗し、結果が丸ごと失われていた。
-      maxOutputTokens: clamp(payload.maxOutputTokens, 1, MAX_OUTPUT_TOKENS_CAP, DEFAULT_OUTPUT_TOKENS),
-    };
-    if (payload.schema) {
-      generationConfig.responseMimeType = 'application/json';
-      generationConfig.responseSchema = payload.schema;
-    }
+      maxTokens: clamp(payload.maxOutputTokens, 1, MAX_OUTPUT_TOKENS_CAP, DEFAULT_OUTPUT_TOKENS),
+      tier: tierOf(payload.tier),
+    });
 
-    const geminiBody = { contents, generationConfig };
-    if (typeof payload.system === 'string' && payload.system.trim()) {
-      geminiBody.systemInstruction = { parts: [{ text: payload.system }] };
-    }
-    const body = JSON.stringify(geminiBody);
-
-    let res;
-    for (let attempt = 0; ; attempt++) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
-      try {
-        res = await fetch(`${GEMINI_URL}?key=${env.GEMINI_API_KEY}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body,
-          signal: controller.signal,
-        });
-      } catch (e) {
-        if (e.name !== 'AbortError') throw e;
-        return new Response(
-          JSON.stringify({ error: { message: 'Gemini timed out' } }),
-          { status: 504, headers: { 'Content-Type': 'application/json', ...cors } },
-        );
-      } finally {
-        clearTimeout(timer);
-      }
-      if ((res.status === 429 || res.status >= 500) && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 2500));
-        continue;
-      }
-      break;
-    }
-
-    const text = await res.text();
     const headers = { 'Content-Type': 'application/json', ...cors };
     if (rate.used) {
       headers['X-AI-Usage'] = `${rate.used}/${rate.limit}`;
       headers['Access-Control-Expose-Headers'] = 'X-AI-Usage';
     }
-    return new Response(text, { status: res.status, headers });
+    if (!result.ok) {
+      return new Response(
+        JSON.stringify({ error: { message: result.message } }),
+        { status: result.status, headers },
+      );
+    }
+    return new Response(JSON.stringify({ text: result.text }), { status: 200, headers });
   },
 };

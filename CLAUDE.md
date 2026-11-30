@@ -33,7 +33,7 @@ npm test         # Workerのユニットテスト + 実ブラウザのスモー�
 | `solo.js` | 英語ひとりごと（`SoloMic`・セッション・レポート）。`app.js` の `startMic` とは別実装 |
 | `style.css` | デザイントークンと全コンポーネント |
 | `sw.js` / `manifest.json` | PWA |
-| `worker/src/index.js` | Gemini中継のCloudflare Worker（APIキーを隠す・認証・レート制限） |
+| `worker/src/index.js` | Claude中継のCloudflare Worker（APIキーを隠す・認証・レート制限） |
 | `vendor/` | 同梱したsupabase-js（CDNの浮動参照は使わない。`vendor/README.md`） |
 | `Task/*.sql` | DBマイグレーション。**Supabaseダッシュボードで手動実行する** |
 
@@ -66,7 +66,14 @@ npm test         # Workerのユニットテスト + 実ブラウザのスモー�
   キャラ間でも「体の高さ / 画布の高さ」を揃える（`equalize-art-scale.mjs`）。
   揃えないと、相棒を変えたときに大きさが変わって見える。
   素材の受け入れ手順と過去の失敗は `Task/art-source/README.md`。
-- **運用費ゼロ。** すべて無料枠で動かす。ローカル計算で済むものにAIを使わない。
+- **AI呼び出しは実費。** Claude APIは完全従量課金で無料枠が無い。
+  **ローカル計算で済むものにAIを使わない。** 用途に見合う一番安いモデルを使う
+  （`worker/src/index.js` の `MODELS`。既定は `fast` = Haiku、日本語の解説が
+  要るものだけ `deep` = Sonnet）。**クライアントにモデルを選ばせない。**
+  受け取るのは `tier` だけで、モデルへの対応づけはWorker側で持つ。
+  レート制限（`DAILY_LIMIT` / `BURST_LIMIT`）と Supabase の認証は、
+  無料枠の保護ではなく実費の歯止めになった。緩めるときはそのつもりで。
+  AI以外（ホスティング・DB・アイコン）は引き続き無料枠で動かす。
 - **一覧の行ごとに外部へ重い要求を出さない。** 単語帳は最大2000行あり、
   遅延読み込みでも行の数だけリクエストが出る。以前、行ごとに画像生成を
   頼んでいて遅く、無料サービスに負荷もかけていた（いまはIconifyの検索結果を
@@ -130,7 +137,9 @@ npm test         # Workerのユニットテスト + 実ブラウザのスモー�
   wrangler 4 が設定の解析で弾くため、`deploy` だけでなく `login` や
   `kv namespace create` まで実行できなくなる。未設定はブロックごと
   コメントアウトで表す（`scripts/check-wrangler.mjs` が検査する）
-- `npx wrangler secret put GEMINI_API_KEY`
+- Worker の依存の導入: `cd worker && npm install`（`@anthropic-ai/sdk` を使う。
+  wrangler がバンドルするので、アプリ本体の「依存ゼロ」はそのまま）
+- `npx wrangler secret put ANTHROPIC_API_KEY`
 - 単語カードのアイコン（Iconify）はAPIキー不要。設定するものは無い
 
 ## 今後の計画
