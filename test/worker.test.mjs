@@ -192,7 +192,11 @@ test('schemaは構造化出力として渡る', async () => {
   aiCalls = [];
   const schema = { type: 'object', properties: { a: { type: 'string' } }, required: ['a'] };
   await post({ prompt: 'x', schema });
-  assert.deepEqual(aiCalls[0].output_config.format, { type: 'json_schema', schema });
+  // additionalProperties は normalizeSchema が補う（Claudeが無いと400で弾くため）
+  assert.deepEqual(aiCalls[0].output_config.format, {
+    type: 'json_schema',
+    schema: { ...schema, additionalProperties: false },
+  });
 });
 
 test('応答は { text } の形で返る', async () => {
@@ -215,6 +219,28 @@ test('上流のエラーは { error: { message } } で返す', async () => {
   assert.equal(res.status, 400);
   assert.ok((await res.json()).error.message, 'messageが無い');
   aiStatus = 200;
+});
+
+test('スキーマは additionalProperties:false を補って送る', async () => {
+  aiCalls.length = 0;
+  await post({ prompt: 'x', schema: {
+    type: 'object',
+    properties: {
+      corrected: { type: 'string' },
+      unused: { type: 'array', items: {
+        type: 'object',
+        properties: { word: { type: 'string' }, reason: { type: 'string' } },
+        required: ['word'],
+      } },
+    },
+    required: ['corrected'],
+  } });
+  const sent = aiCalls.at(-1).output_config.format.schema;
+  assert.equal(sent.additionalProperties, false, 'トップレベルに付いていない');
+  assert.deepEqual(sent.required, ['corrected', 'unused'], 'requiredが全項目でない');
+  const nested = sent.properties.unused.items;
+  assert.equal(nested.additionalProperties, false, '入れ子に付いていない');
+  assert.deepEqual(nested.required, ['word', 'reason'], '入れ子のrequiredが全項目でない');
 });
 
 test('残高切れは no_credit として返す', async () => {

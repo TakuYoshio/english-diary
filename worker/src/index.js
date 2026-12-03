@@ -390,6 +390,24 @@ function errorCodeFor(status, message) {
   return 'upstream';
 }
 
+// Claudeの構造化出力は、objectごとに additionalProperties: false と、
+// すべてのプロパティが required に入っていることを要求する（満たさないと400）。
+// クライアント側のスキーマに毎回書かせると書き漏れが起きるので、ここで整える。
+// required に全部入れても困らない: 欠けた項目はクライアントが既定値で補う。
+function normalizeSchema(node) {
+  if (Array.isArray(node)) return node.map(normalizeSchema);
+  if (!node || typeof node !== 'object') return node;
+
+  const out = {};
+  for (const [key, value] of Object.entries(node)) out[key] = normalizeSchema(value);
+
+  if (out.type === 'object' && out.properties && typeof out.properties === 'object') {
+    out.additionalProperties = false;
+    out.required = Object.keys(out.properties);
+  }
+  return out;
+}
+
 // 上流の本文は長くJSONを含むことがある。合図だけ短く返す。
 const SHORT_MESSAGES = {
   no_credit: 'AI credit exhausted',
@@ -421,7 +439,7 @@ async function callClaude(env, { messages, system, schema, maxTokens, tier }) {
     output_config: { effort: EFFORT[tier] },
   };
   if (system) req.system = system;
-  if (schema) req.output_config.format = { type: 'json_schema', schema };
+  if (schema) req.output_config.format = { type: 'json_schema', schema: normalizeSchema(schema) };
 
   try {
     const res = await client.messages.create(req);
