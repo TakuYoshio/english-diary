@@ -152,6 +152,7 @@ const TRANSLATIONS = {
     // Timeout
     'error-ai-timeout': '応答に時間がかかりすぎたため中断しました。もう一度お試しください',
     // AIの失敗。上流の生のエラー本文は出さず、できることが分かる文面にする。
+    'ai-corrected-failed': '添削できませんでした。下はあなたが書いた英文のままです',
     'error-ai-no-credit': 'AIの利用枠が足りていません。管理者にお知らせください',
     'error-ai-bad-key': 'AIの設定に問題があります。管理者にお知らせください',
     'error-ai-busy': 'AIが混み合っています。少し時間をおいてもう一度お試しください',
@@ -432,6 +433,7 @@ const TRANSLATIONS = {
     // Timeout
     'error-ai-timeout': 'Timed out — please try again',
     // AIの失敗。上流の生のエラー本文は出さず、できることが分かる文面にする。
+    'ai-corrected-failed': 'Could not correct this. Below is your own English, unchanged',
     'error-ai-no-credit': 'The AI quota has run out. Please let the administrator know',
     'error-ai-bad-key': 'The AI is misconfigured. Please let the administrator know',
     'error-ai-busy': 'The AI is busy right now — please try again in a moment',
@@ -1385,28 +1387,12 @@ async function goStep5() {
   window._aiCorrectionFailed = false;
   window._aiDetailFailed = false;
 
-  const fastPromise = callAI(buildFastCorrectionPrompt(jp, en1, words, en2), FAST_CORRECTION_SCHEMA)
-    .then(res => {
-      const data = JSON.parse(res);
-      if (!data.corrected) throw new Error('empty response');
-      // _correctedText は保存とTTSに使うので、常にプレーンなまま保つ
-      window._correctedText = data.corrected;
-      window._usedWords = Array.isArray(data.used_words) ? data.used_words : [];
-      correctedEl.innerHTML = highlightUsedWords(data.corrected, window._usedWords);
-    })
-    .catch(e => {
-      correctedEl.textContent = en2;
-      window._correctedText = en2;
-      window._usedWords = [];
-      // 添削に失敗した事実を残す。これを見ずに保存するとエラー文がDBのcorrectedに入る。
-      window._aiCorrectionFailed = true;
-      showToast(t('error-ai') + e.message, 'error');
-    });
-
+  // 再試行ボタンから同じ呼び出しを繰り返せるよう、引数を取っておく。
   // 詳細フィードバックは4カテゴリ分の添削と日本語解説を含むため長くなる。
   // Worker側の既定値では足りず、JSONが途中で切れてparseに失敗することがあった。
-  // 再試行ボタンから同じ呼び出しを繰り返せるよう、引数を取っておく。
   _aiDetailArgs = { jp, en1, words, en2 };
+
+  const fastPromise = runFastCorrection();
   const detailedPromise = runDetailedFeedback();
 
   await Promise.allSettled([fastPromise, detailedPromise]);
@@ -1414,6 +1400,21 @@ async function goStep5() {
   stopProgress();
   setStep5Busy(false);
   settleStep5Mascot();
+  renderRetryButton();
+}
+
+// 再試行ボタンは1つだけ置く。英文と解説の両方が落ちたときに2つ並ぶと、
+// どちらを押せばいいのか分からなくなる。押せば失敗したほうが両方やり直る。
+// 英文が出ていないほうが困るので、落ちていれば英文の側に置く。
+function renderRetryButton() {
+  document.querySelectorAll('.ai-retry-wrap').forEach(el => el.remove());
+  if (!window._aiCorrectionFailed && !window._aiDetailFailed) return;
+  const boxId = window._aiCorrectionFailed ? 'ai-corrected-text' : 'ai-feedback-text';
+  const wrap = document.createElement('div');
+  wrap.className = 'ai-retry-wrap';
+  wrap.innerHTML =
+    `<button type="button" class="btn btn-sm" id="ai-retry-btn" onclick="retryAiCorrection()">${t('btn-ai-retry')}</button>`;
+  document.getElementById(boxId).appendChild(wrap);
 }
 
 // 添削の結果に合わせて表情を決める。
@@ -1430,8 +1431,38 @@ function settleStep5Mascot() {
   }
 }
 
-// 詳細フィードバックだけを投げる。初回と「もう一度添削する」で共用する。
+// 添削の引数。初回と「もう一度添削する」で共用する。
 let _aiDetailArgs = null;
+
+// 英文の書き直しだけを投げる。これが落ちたままだと、利用者には自分の書いた英文が
+// そのまま出る。シャドーイングの材料が元の文では意味が無いので、再試行できる形で
+// 切り出してある（以前は再試行が解説にしか効かず、英文は直らないままだった）。
+function runFastCorrection() {
+  const { jp, en1, words, en2 } = _aiDetailArgs;
+  const correctedEl = document.getElementById('ai-corrected-text');
+  return callAI(buildFastCorrectionPrompt(jp, en1, words, en2), FAST_CORRECTION_SCHEMA)
+    .then(res => {
+      const data = JSON.parse(res);
+      if (!data.corrected) throw new Error('empty response');
+      window._aiCorrectionFailed = false;
+      // _correctedText は保存とTTSに使うので、常にプレーンなまま保つ
+      window._correctedText = data.corrected;
+      window._usedWords = Array.isArray(data.used_words) ? data.used_words : [];
+      correctedEl.innerHTML = highlightUsedWords(data.corrected, window._usedWords);
+    })
+    .catch(e => {
+      // 自分の書いた英文をそのまま出すと、添削されたものと見分けがつかない。
+      // 添削が通らなかったことを必ず画面に明示する。
+      correctedEl.innerHTML =
+        `<p class="fb-fail-lead">${escapeHtml(t('ai-corrected-failed'))}</p>` +
+        `<p class="ai-text-original">${escapeHtml(en2)}</p>`;
+      window._correctedText = en2;
+      window._usedWords = [];
+      // 添削に失敗した事実を残す。これを見ずに保存するとエラー文がDBのcorrectedに入る。
+      window._aiCorrectionFailed = true;
+      showToast(t('error-ai') + e.message, 'error');
+    });
+}
 
 function runDetailedFeedback() {
   const { jp, en1, words, en2 } = _aiDetailArgs;
@@ -1463,25 +1494,35 @@ function runDetailedFeedback() {
     const lead = window._aiCorrectionFailed ? t('fb-both-fail') : t('fb-partial-fail');
     feedbackEl.innerHTML =
       `<p class="fb-fail-lead">${escapeHtml(lead)}</p>` +
-      `<p class="fb-fail-detail">${escapeHtml(e.message)}</p>` +
-      `<button type="button" class="btn btn-sm" id="ai-retry-btn" onclick="retryDetailedFeedback()">${t('btn-ai-retry')}</button>`;
+      `<p class="fb-fail-detail">${escapeHtml(e.message)}</p>`;
     renderCategorizedFeedback([]);
   });
 }
 
-async function retryDetailedFeedback() {
+// 失敗したほうを投げ直す。英文と解説は別々に落ちうるので、両方見る。
+async function retryAiCorrection() {
   if (_aiCorrecting || !_aiDetailArgs) return;
   _aiCorrecting = true;
   setStep5Busy(true);
-  const feedbackEl = document.getElementById('ai-feedback-text');
-  feedbackEl.innerHTML = `<span class="loading-text">${t('loading-feedback')}</span>`;
   if (typeof mascotSetMood === 'function') mascotSetMood('step5-mascot', 'thinking');
   const stopProgress = startAiProgress();
-  await runDetailedFeedback();
+
+  const jobs = [];
+  if (window._aiCorrectionFailed) {
+    document.getElementById('ai-corrected-text').innerHTML = skeletonHtml(3, t('loading-correcting'));
+    jobs.push(runFastCorrection());
+  }
+  if (window._aiDetailFailed) {
+    document.getElementById('ai-feedback-text').innerHTML = skeletonHtml(4, t('loading-feedback'));
+    jobs.push(runDetailedFeedback());
+  }
+  await Promise.allSettled(jobs);
+
   _aiCorrecting = false;
   stopProgress();
   setStep5Busy(false);
   settleStep5Mascot();
+  renderRetryButton();
 }
 
 // 添削を待っている間は先に進ませない（空の結果のまま保存されるのを防ぐ）

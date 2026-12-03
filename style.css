@@ -464,6 +464,10 @@ body {
 /* ── 添削が取れなかったときの案内 ── */
 .fb-fail-lead { margin: 0 0 4px; font-size: 14px; color: var(--text-muted); line-height: 1.6; }
 .fb-fail-detail { margin: 0 0 10px; font-size: 12px; color: var(--text-faint); }
+/* 添削できなかったときに出る「自分が書いた英文」。添削済みの文と見分けが付くよう、
+   本文より一段落として読める見た目にする。 */
+.ai-text-original { margin: 0; color: var(--text-muted); }
+.ai-retry-wrap { margin-top: 10px; }
 .tts-bar {
   display: flex; align-items: center; gap: 10px;
   margin-top: 12px; padding-top: 12px;
