@@ -376,7 +376,34 @@ function toClaudeMessages(contents) {
   }));
 }
 
-// Claudeを1回呼ぶ。失敗はthrowせず { ok, status, text, message } で返す。
+// 上流の失敗を、利用者に出せる短い合図（code）に translate する。
+// 生のエラー本文をそのままクライアントへ流すと、request_id や英語のJSONが
+// 日記を書きに来た人の画面に出てしまう。詳細はWorkerのログにだけ残す。
+function errorCodeFor(status, message) {
+  const m = String(message || '').toLowerCase();
+  if (m.includes('credit balance')) return 'no_credit';
+  if (status === 401 || m.includes('invalid x-api-key')) return 'bad_key';
+  if (status === 429) return 'busy';
+  if (status === 529 || m.includes('overloaded')) return 'busy';
+  if (status === 504) return 'timeout';
+  if (status >= 500) return 'upstream';
+  return 'upstream';
+}
+
+// 上流の本文は長くJSONを含むことがある。合図だけ短く返す。
+const SHORT_MESSAGES = {
+  no_credit: 'AI credit exhausted',
+  bad_key: 'AI key rejected',
+  busy: 'AI busy',
+  timeout: 'AI timed out',
+  declined: 'The model declined this request',
+  upstream: 'AI call failed',
+};
+function shortMessage(result) {
+  return SHORT_MESSAGES[result.code] || SHORT_MESSAGES.upstream;
+}
+
+// Claudeを1回呼ぶ。失敗はthrowせず { ok, status, code, message } で返す。
 async function callClaude(env, { messages, system, schema, maxTokens, tier }) {
   const client = new Anthropic({
     apiKey: env.ANTHROPIC_API_KEY,
@@ -405,18 +432,21 @@ async function callClaude(env, { messages, system, schema, maxTokens, tier }) {
     // 安全分類による拒否。中身が空のまま200を返すとクライアント側で
     // 「empty response」になって原因が分からなくなる。
     if (res.stop_reason === 'refusal') {
-      return { ok: false, status: 422, message: 'The model declined this request' };
+      return { ok: false, status: 422, code: 'declined', message: 'The model declined this request' };
     }
     return { ok: true, text, usage: res.usage };
   } catch (e) {
     if (e instanceof Anthropic.APIError) {
       // 529（overloaded）は 5xx と同じ扱いでよい。クライアントの分岐に乗る。
-      return { ok: false, status: e.status || 502, message: e.message };
+      const status = e.status || 502;
+      console.error('Anthropic API error', status, e.message);
+      return { ok: false, status, code: errorCodeFor(status, e.message), message: e.message };
     }
     if (e && e.name === 'AbortError') {
-      return { ok: false, status: 504, message: 'The model timed out' };
+      return { ok: false, status: 504, code: 'timeout', message: 'The model timed out' };
     }
-    return { ok: false, status: 502, message: String((e && e.message) || e) };
+    console.error('AI call failed', e);
+    return { ok: false, status: 502, code: 'upstream', message: String((e && e.message) || e) };
   }
 }
 
@@ -488,8 +518,10 @@ export default {
       headers['Access-Control-Expose-Headers'] = 'X-AI-Usage';
     }
     if (!result.ok) {
+      // message は英語の短い説明のまま残す（開発時の手がかり）。利用者に見せる
+      // 文面はクライアントが code から組み立てるので、上流の生の本文は出さない。
       return new Response(
-        JSON.stringify({ error: { message: result.message } }),
+        JSON.stringify({ error: { code: result.code || 'upstream', message: shortMessage(result) } }),
         { status: result.status, headers },
       );
     }

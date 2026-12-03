@@ -151,6 +151,12 @@ const TRANSLATIONS = {
     'loading-vocab-lookup': 'AIで調べています…', 'error-vocab-lookup': '単語検索エラー: ',
     // Timeout
     'error-ai-timeout': '応答に時間がかかりすぎたため中断しました。もう一度お試しください',
+    // AIの失敗。上流の生のエラー本文は出さず、できることが分かる文面にする。
+    'error-ai-no-credit': 'AIの利用枠が足りていません。管理者にお知らせください',
+    'error-ai-bad-key': 'AIの設定に問題があります。管理者にお知らせください',
+    'error-ai-busy': 'AIが混み合っています。少し時間をおいてもう一度お試しください',
+    'error-ai-declined': 'この内容はAIが添削できませんでした。表現を変えてお試しください',
+    'error-ai-failed': 'AIの応答を取得できませんでした。もう一度お試しください',
     // First pronunciation attempt
     'first-attempt-label': '📌 初回の結果',
     'first-attempt-score-label': '初回スコア: {score}%',
@@ -425,6 +431,12 @@ const TRANSLATIONS = {
     'loading-vocab-lookup': 'Looking up with AI…', 'error-vocab-lookup': 'Lookup error: ',
     // Timeout
     'error-ai-timeout': 'Timed out — please try again',
+    // AIの失敗。上流の生のエラー本文は出さず、できることが分かる文面にする。
+    'error-ai-no-credit': 'The AI quota has run out. Please let the administrator know',
+    'error-ai-bad-key': 'The AI is misconfigured. Please let the administrator know',
+    'error-ai-busy': 'The AI is busy right now — please try again in a moment',
+    'error-ai-declined': 'The AI could not work with this text. Try rewording it',
+    'error-ai-failed': 'Could not get a response from the AI — please try again',
     // First pronunciation attempt
     'first-attempt-label': '📌 First attempt',
     'first-attempt-score-label': 'First attempt: {score}%',
@@ -3505,8 +3517,23 @@ async function _postWorker(payload, timeoutMs) {
     // 403 は利用回数の上限。再試行しても無駄なので専用のメッセージを出す。
     if (res.status === 403) throw new Error(t('error-ai-quota'));
     const data = await res.json();
-    if (data.error) throw new Error(data.error.message);
+    if (data.error) throw new Error(aiErrorMessage(data.error));
     return data;
+  }
+}
+
+// Workerが返す code を、利用者に見せる文面にする。生の message は出さない
+// （request_id や英語のJSONが日記を書きに来た人の画面に出てしまうため）。
+// t() を直接書く。キーを表引きにすると check-wiring.mjs が参照を追えず、
+// 使っているキーを「未使用」と誤って警告するため。
+function aiErrorMessage(err) {
+  switch (err && err.code) {
+    case 'no_credit': return t('error-ai-no-credit');
+    case 'bad_key':   return t('error-ai-bad-key');
+    case 'busy':      return t('error-ai-busy');
+    case 'timeout':   return t('error-ai-timeout');
+    case 'declined':  return t('error-ai-declined');
+    default:          return t('error-ai-failed');
   }
 }
 

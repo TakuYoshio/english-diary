@@ -9,6 +9,7 @@ let iconCalls = [];
 let iconStatus = 200;
 let aiReply = '{}';
 let aiStatus = 200;
+let aiErrMsg = 'boom';
 let aiStopReason = 'end_turn';
 let authOk = true;
 
@@ -52,7 +53,7 @@ globalThis.fetch = async (url, init) => {
   if (u.includes('api.anthropic.com')) {
     aiCalls.push(JSON.parse(init.body));
     if (aiStatus !== 200) {
-      return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'boom' } }),
+      return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: aiErrMsg } }),
         { status: aiStatus, headers: { 'Content-Type': 'application/json' } });
     }
     return new Response(JSON.stringify({
@@ -214,6 +215,40 @@ test('上流のエラーは { error: { message } } で返す', async () => {
   assert.equal(res.status, 400);
   assert.ok((await res.json()).error.message, 'messageが無い');
   aiStatus = 200;
+});
+
+test('残高切れは no_credit として返す', async () => {
+  aiStatus = 400;
+  aiErrMsg = 'Your credit balance is too low to access the Anthropic API.';
+  const res = await post({ prompt: 'x' });
+  assert.equal((await res.json()).error.code, 'no_credit');
+  aiStatus = 200; aiErrMsg = 'boom';
+});
+
+test('上流の生のエラー本文を利用者に流さない', async () => {
+  aiStatus = 400;
+  aiErrMsg = 'Your credit balance is too low. request_id req_011Cheu5qpVa7nggDd7qM6Z2';
+  const res = await post({ prompt: 'x' });
+  const body = JSON.stringify(await res.json());
+  assert.ok(!body.includes('request_id'), 'request_idが漏れている');
+  assert.ok(!body.includes('credit balance is too low'), '上流の本文が漏れている');
+  aiStatus = 200; aiErrMsg = 'boom';
+});
+
+test('混雑（429・529）は busy にまとめる', async () => {
+  for (const st of [429, 529]) {
+    aiStatus = st;
+    const res = await post({ prompt: 'x' });
+    assert.equal((await res.json()).error.code, 'busy', `${st} が busy でない`);
+  }
+  aiStatus = 200;
+});
+
+test('モデルの拒否には declined の code が付く', async () => {
+  aiStopReason = 'refusal';
+  const res = await post({ prompt: 'x' });
+  assert.equal((await res.json()).error.code, 'declined');
+  aiStopReason = 'end_turn';
 });
 
 test('長すぎるプロンプトは413', async () => {
