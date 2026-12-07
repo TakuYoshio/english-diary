@@ -26,6 +26,9 @@ page.on('pageerror', e => errors.push('pageerror: ' + e.message));
 let workerCalls = [];
 let photoReply = null;      // null のあいだは失敗させる（写真が取れない環境の再現）
 let photoImageRequests = 0; // 写真CDNへ実際に出たリクエスト数
+// AIの応答。null のあいだは失敗させる。オブジェクトを入れると、それが
+// callAI の戻り値（JSON文字列）として返る。AI経路の分岐をブラウザで試すため。
+let aiReply = null;
 
 await page.route('**/*', route => {
   const url = route.request().url();
@@ -33,7 +36,15 @@ await page.route('**/*', route => {
     return route.fulfill({ contentType: 'application/javascript', body: stub });
   }
   if (/workers\.dev/.test(url)) {
-    workerCalls.push(JSON.parse(route.request().postData() || '{}'));
+    const body = JSON.parse(route.request().postData() || '{}');
+    workerCalls.push(body);
+    if (body.prompt) {
+      if (!aiReply) return route.abort();
+      return route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({ text: JSON.stringify(aiReply) }),
+      });
+    }
     if (!photoReply) return route.abort();
     return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ photos: photoReply }) });
   }
@@ -258,7 +269,9 @@ await page.evaluate(() => {
   }
   window.SpeechRecognition = FakeSR;
   window.webkitSpeechRecognition = FakeSR;
-  // レポート生成はAIを呼ぶのでスタブに差し替える
+  // レポート生成はAIを呼ぶのでスタブに差し替える。
+  // 本物は取っておく（あとのテストはWorkerのスタブ越しに本物を通す）。
+  window.__realCallAI = window.callAI;
   window.callAI = async () => JSON.stringify({
     summary_jp: 'よく話せていました。',
     stats: { fluency_score: 72, variety_score: 65, accuracy_score: 80, used_vocab: ['café'] },
@@ -640,6 +653,173 @@ check('もう一度押すと開く', density.reopened);
 check('開いたら英語欄にフォーカスが入る', density.focused);
 check('件数が裸の数字でない', /語|words/.test(density.countLabel), density.countLabel);
 check('メモが空の行に空のメモ欄を描かない', density.emptyNotes === 0, String(density.emptyNotes));
+
+// ── AIの単語検索（訳＋言い換え＋例文） ───────────────────────────────────
+// Workerはスタブなので、AIの出力の形だけを固定して画面側の分岐を見る。
+aiReply = {
+  translation: 'get the hang of it',
+  alternatives: ['pick it up', 'get used to it'],
+  example_en: 'I finally got the hang of it.',
+  example_jp: 'ようやくコツをつかめた。',
+  note: 'casual',
+};
+const lookup = await page.evaluate(async () => {
+  // 独り言レポート用に差し替えた callAI を本物へ戻す。
+  // ここから先は Worker のスタブ（aiReply）で応答を作る。
+  window.callAI = window.__realCallAI;
+  switchTab('diary');
+  // 自動検索はトグルで止まる。ここでは検索そのものを見たいので通す。
+  currentProfile = { ...(currentProfile || {}), auto_vocab_lookup: true };
+  document.getElementById('unknown-words-list').innerHTML = '';
+  addWordRow('コツをつかむ');
+  // 高さを測るので、STEP3を実際に表示してから引く（非表示だと0になる）
+  maxDiaryStepReached = 3;
+  goToDiaryStep(3);
+  const row = document.querySelector('.word-row');
+  await autoLookupOnBlur(row.querySelector('.word-jp'), 'jp2en');
+  const chips = [...row.querySelectorAll('.word-alt-chip')];
+  const before = row.querySelector('.word-en').value;
+  chips[0].click();
+  return {
+    en: before,
+    note: row.querySelector('.word-note').value,
+    chipCount: chips.length,
+    noteH: Math.round(row.querySelector('.word-note').clientHeight),
+    noteSH: row.querySelector('.word-note').scrollHeight,
+    noteFits: row.querySelector('.word-note').scrollHeight <= row.querySelector('.word-note').clientHeight + 1,
+    // 押した候補が英語欄に入り、元の語が候補側へ移る（押し間違えても戻せる）
+    swappedEn: row.querySelector('.word-en').value,
+    swappedChip: chips[0].textContent,
+  };
+});
+check('調べると英訳が入る', lookup.en === 'get the hang of it', lookup.en);
+check('メモに注意と例文が入る',
+  /casual/.test(lookup.note) && /got the hang of it/.test(lookup.note) && /コツ/.test(lookup.note),
+  JSON.stringify(lookup.note));
+check('言い換え候補がチップで出る', lookup.chipCount === 2, String(lookup.chipCount));
+// 例文を入れると3行になる。高さが固定のままだと3行目が隠れて読めない。
+check('例文を入れたメモ欄が隠れない', lookup.noteFits, `高さ${lookup.noteH} / 内容${lookup.noteSH}`);
+check('候補を押すと英語欄と入れ替わる',
+  lookup.swappedEn === 'pick it up' && lookup.swappedChip === 'get the hang of it',
+  `${lookup.swappedEn} / ${lookup.swappedChip}`);
+
+// 自分で書いたメモは上書きしない。候補も例文も無い応答で落ちない。
+aiReply = { translation: 'commute', alternatives: [], example_en: '', example_jp: '', note: '' };
+const lookup2 = await page.evaluate(async () => {
+  document.getElementById('unknown-words-list').innerHTML = '';
+  addWordRow('通勤する');
+  const row = document.querySelector('.word-row');
+  row.querySelector('.word-note').value = '自分のメモ';
+  await autoLookupOnBlur(row.querySelector('.word-jp'), 'jp2en');
+  return {
+    en: row.querySelector('.word-en').value,
+    note: row.querySelector('.word-note').value,
+    chips: row.querySelectorAll('.word-alt-chip').length,
+  };
+});
+check('自分で書いたメモは上書きされない', lookup2.note === '自分のメモ', lookup2.note);
+check('候補も例文も空でも落ちない', lookup2.en === 'commute' && lookup2.chips === 0,
+  `${lookup2.en} / チップ${lookup2.chips}`);
+
+// 単語帳タブの「AIで調べる」。トグルがOFFでも、押したときは動くこと。
+aiReply = {
+  translation: 'run errands',
+  alternatives: ['do some errands'],
+  example_en: 'I ran errands all morning.',
+  example_jp: '午前中ずっと用事を済ませていた。',
+  note: '',
+};
+const formLookup = await page.evaluate(async () => {
+  switchTab('vocab');
+  currentProfile = { ...(currentProfile || {}), auto_vocab_lookup: false };
+  toggleVocabAdd(true);
+  document.getElementById('v-en').value = '';
+  document.getElementById('v-note').value = '';
+  document.getElementById('v-jp').value = '用事を済ませる';
+  await lookupVocabFromForm();
+  return {
+    en: document.getElementById('v-en').value,
+    note: document.getElementById('v-note').value,
+    chips: document.querySelectorAll('#v-alts .word-alt-chip').length,
+  };
+});
+check('単語帳でもAIで引ける（トグルOFFでも動く）',
+  formLookup.en === 'run errands' && formLookup.chips === 1, `${formLookup.en} / チップ${formLookup.chips}`);
+check('単語帳の引き直しでも例文がメモに入る', /ran errands/.test(formLookup.note), formLookup.note);
+
+// ── フィードバックの語を単語帳に入れるボタン ─────────────────────────────
+const fbVocab = await page.evaluate(async () => {
+  renderFeedback({
+    good_points: ['ok'],
+    new_vocab: [
+      { en: 'bump into', jp: 'ばったり会う', example_en: 'I bumped into an old friend.', example_jp: '旧友にばったり会った。' },
+    ],
+  }, 'ai-feedback-text');
+  const btn = document.querySelector('#ai-feedback-text .fb-vocab-add');
+  const shown = {
+    word: document.querySelector('#ai-feedback-text .fb-vocab-word')?.textContent.trim() || '',
+    ex: document.querySelector('#ai-feedback-text .fb-vocab-ex')?.textContent.trim() || '',
+    exJp: document.querySelector('#ai-feedback-text .fb-vocab-ex-jp')?.textContent.trim() || '',
+  };
+  await addVocabFromFeedback(btn);
+  await new Promise(r => setTimeout(r, 200));
+  const added = allVocab.find(v => v.en === 'bump into');
+  // 2度目は押せない（ボタンが落ちている）こと
+  const countBefore = allVocab.length;
+  await addVocabFromFeedback(btn);
+  return {
+    ...shown,
+    addedJp: added?.jp || '',
+    addedNote: added?.note || '',
+    disabled: btn.disabled,
+    label: btn.textContent.trim(),
+    countBefore,
+    countAfter: allVocab.length,
+  };
+});
+check('語と訳が出る', /bump into/.test(fbVocab.word) && /ばったり/.test(fbVocab.word), fbVocab.word);
+check('例文が英日で出る', /bumped into/.test(fbVocab.ex) && /旧友/.test(fbVocab.exJp),
+  `${fbVocab.ex} / ${fbVocab.exJp}`);
+check('押すと単語帳に訳つきで入る', fbVocab.addedJp === 'ばったり会う', fbVocab.addedJp);
+check('メモに例文が入る（訳はjp列なので入れない）',
+  /bumped into/.test(fbVocab.addedNote) && !/ばったり会う/.test(fbVocab.addedNote), fbVocab.addedNote);
+check('押したあとはボタンが落ちて印が付く',
+  fbVocab.disabled && /単語帳|vocabulary/.test(fbVocab.label), fbVocab.label);
+check('二度押しても重複しない', fbVocab.countAfter === fbVocab.countBefore,
+  `${fbVocab.countBefore} → ${fbVocab.countAfter}`);
+
+// new_vocab を持たない旧エントリで節が出ないこと
+const fbLegacy = await page.evaluate(() => {
+  renderFeedback({ good_points: ['ok'] }, 'ai-feedback-text');
+  return document.querySelectorAll('#ai-feedback-text .fb-vocab-add').length;
+});
+check('new_vocab が無い旧エントリでは節が出ない', fbLegacy === 0, String(fbLegacy));
+
+// 保存で勝手に増えないこと（以前は語彙カテゴリの添削を全部黙って入れていた）
+const autoAdd = await page.evaluate(async () => {
+  switchTab('diary');
+  document.getElementById('diary-jp').value  = '自動追加の退行テスト';
+  document.getElementById('diary-en1').value = 'regression test';
+  document.getElementById('diary-en2').value = 'a regression test';
+  document.getElementById('unknown-words-list').innerHTML = '';
+  addWordRow();
+  window._correctedText = 'This is a regression test.';
+  window._aiCorrectionFailed = false;
+  window._lastFeedback = {
+    good_points: [], categories: [{
+      category: 'vocabulary',
+      corrections: [{ before: 'test', after: 'dress rehearsal', explanation: 'x', jp: 'リハーサル' }],
+    }],
+    vocab_usage: '', unused_words: [], new_vocab: [], used_words: [],
+  };
+  await saveDiary();
+  await new Promise(r => setTimeout(r, 300));
+  switchTab('vocab');
+  await new Promise(r => setTimeout(r, 200));
+  return allVocab.some(v => v.en === 'dress rehearsal');
+});
+check('保存しても添削の語が勝手に増えない', autoAdd === false, String(autoAdd));
+aiReply = null;
 
 // ── 仲間の選択 ────────────────────────────────────────────────────────────
 const buddy = await page.evaluate(async () => {

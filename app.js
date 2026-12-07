@@ -129,6 +129,14 @@ const TRANSLATIONS = {
     'ai-corrections-label': '🔍 修正ポイント',
     'fb-good': '👍 良かった点', 'fb-improve': '📈 改善点', 'fb-vocab': '📚 調べた単語の使い方',
     'fb-unused': '🔖 今回は使わなかった単語',
+    'fb-new-vocab': '📘 覚えておきたい表現',
+    'btn-fb-vocab-add': '＋ 単語帳に入れる',
+    'btn-fb-vocab-added': '✓ 単語帳にあります',
+    'toast-fb-vocab-added': '単語帳に追加しました',
+    'toast-fb-vocab-dup': 'この単語はすでに単語帳にあります',
+    'btn-vocab-lookup': 'AIで調べる',
+    'alert-vocab-lookup-empty': '英語か日本語のどちらかを入れてください',
+    'label-word-alts': 'こうも言えます:',
     'type-grammar': '文法', 'type-vocabulary': '語彙', 'type-naturalness': '自然さ', 'type-spelling': 'スペル',
     'quiz-typo-note': '（スペルに注意！）',
     'word-feedback-hint': '赤い単語が認識されませんでした。もう一度挑戦！',
@@ -410,6 +418,14 @@ const TRANSLATIONS = {
     'ai-corrections-label': '🔍 Corrections',
     'fb-good': '👍 What you did well', 'fb-improve': '📈 Improvements', 'fb-vocab': '📚 Vocabulary usage',
     'fb-unused': '🔖 Words left out this time',
+    'fb-new-vocab': '📘 Worth remembering',
+    'btn-fb-vocab-add': '＋ Add to vocabulary',
+    'btn-fb-vocab-added': '✓ In your vocabulary',
+    'toast-fb-vocab-added': 'Added to your vocabulary',
+    'toast-fb-vocab-dup': 'This word is already in your vocabulary',
+    'btn-vocab-lookup': 'Look up with AI',
+    'alert-vocab-lookup-empty': 'Enter either the English or the translation',
+    'label-word-alts': 'You could also say:',
     'type-grammar': 'Grammar', 'type-vocabulary': 'Vocabulary', 'type-naturalness': 'Naturalness', 'type-spelling': 'Spelling',
     'quiz-typo-note': ' (watch the spelling!)',
     'word-feedback-hint': 'Red words were not recognized. Try again!',
@@ -1106,6 +1122,7 @@ function addWordRow(jp = '') {
       <button class="icon-btn red" onclick="removeWordRow(this)">✕</button>
     </div>
     <textarea class="input word-note" placeholder="${escapeHtml(t('ph-word-note'))}" aria-label="${escapeHtml(t('ph-word-note'))}"></textarea>
+    <div class="word-ai-alts"></div>
   `;
   document.getElementById('unknown-words-list').appendChild(row);
 }
@@ -1134,6 +1151,38 @@ function addWordNote() {
   input.value = '';
   showToast(t('toast-word-note-added'));
 }
+// 単語帳タブの追加フォームからAIに引かせる。トグル auto_vocab_lookup は見ない。
+// あれは「勝手にAIを呼ぶか」の設定で、利用者が押した操作を止めるものではない。
+async function lookupVocabFromForm() {
+  const enEl = document.getElementById('v-en');
+  const jpEl = document.getElementById('v-jp');
+  const noteEl = document.getElementById('v-note');
+  const btn = document.getElementById('v-lookup-btn');
+  const en = enEl.value.trim(), jp = jpEl.value.trim();
+  if (!en && !jp) { showToast(t('alert-vocab-lookup-empty'), 'warn'); return; }
+
+  // 英語が入っていればそれを基準にする（両方埋まっていても引き直せる）
+  const direction = en ? 'en2jp' : 'jp2en';
+  const word = en || jp;
+  const targetEl = direction === 'en2jp' ? jpEl : enEl;
+
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = t('loading-vocab-lookup');
+  try {
+    const res = await callAI(buildVocabLookupPrompt(word, direction, ''), VOCAB_LOOKUP_SCHEMA);
+    const data = JSON.parse(res);
+    if (data.translation) targetEl.value = data.translation;
+    if (!noteEl.value.trim()) noteEl.value = composeWordNote(data);
+    if (direction === 'jp2en') renderAltChips(document.getElementById('v-alts'), data.alternatives, 'pickVocabAlt');
+  } catch (e) {
+    showToast(t('error-vocab-lookup') + e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
 function removeWordRow(btn) {
   const rows = document.querySelectorAll('.word-row');
   if (rows.length > 1) btn.closest('.word-row').remove();
@@ -1142,14 +1191,74 @@ function removeWordRow(btn) {
 // ── AI単語自動検索（トグルON時、Step3の入力欄からフォーカスが外れたら発火） ──
 const VOCAB_LOOKUP_SCHEMA = {
   type: 'object',
-  properties: { translation: { type: 'string' }, note: { type: 'string' } },
+  properties: {
+    translation: { type: 'string' },
+    // 同じ意味で使える別の言い方。訳が1つだけだと「これで合っているのか」が
+    // 分からず、結局自分で調べ直すことになる。
+    alternatives: { type: 'array', items: { type: 'string' } },
+    example_en: { type: 'string' },
+    example_jp: { type: 'string' },
+    note: { type: 'string' },
+  },
   required: ['translation'],
 };
 
+// Worker の normalizeSchema が全プロパティを required に補うため、AIは
+// 空文字・空配列を返してくる。受け取る側は必ず既定値で読む。
+const LOOKUP_OUTPUT_RULES = `Fill the JSON fields as follows:
+- "translation": the single most natural, commonly-used translation.
+- "alternatives": 0-3 OTHER ways to say the same thing, each usable in place of "translation". Do not repeat "translation". Leave the array empty rather than padding it with words that do not really fit.
+- "example_en": one short English sentence (max 12 words) that uses the word naturally.
+- "example_jp": the translation of "example_en".
+- "note": a usage caution ONLY if there is one worth knowing (max 15 words). Empty string otherwise.`;
+
 function buildVocabLookupPrompt(word, direction, contextJp) {
   return direction === 'jp2en'
-    ? `Translate this Japanese word/phrase into natural, commonly-used English suitable for a diary sentence: "${word}". Diary context (for disambiguation): "${contextJp || ''}". Return the best single English translation in "translation", and optionally a very short (max 15 words) usage note in "note" (leave "note" empty if not needed).`
-    : `Translate this English word/phrase into natural Japanese: "${word}". Return the best single Japanese translation in "translation", and optionally a very short usage note in "note".`;
+    ? `Translate this Japanese word/phrase into natural, commonly-used English suitable for a diary sentence: "${word}". Diary context (for disambiguation): "${contextJp || ''}". If the context fits, make "example_en" close to how the word would be used in that diary.
+
+${LOOKUP_OUTPUT_RULES}`
+    : `Translate this English word/phrase into natural Japanese: "${word}". "translation", "alternatives" and "example_jp" are Japanese; "example_en" is English and uses "${word}".
+
+${LOOKUP_OUTPUT_RULES}`;
+}
+
+// 例文はシャドーイングと復習のときに効くので、メモ欄に残して単語帳まで運ぶ。
+// 専用の列を足さずに済み、単語カードとクイズのヒントにそのまま出る。
+function composeWordNote(data) {
+  return [data.note, data.example_en, data.example_jp]
+    .map(s => String(s || '').trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+// 言い換え候補のチップ。押すと英語欄と入れ替わるので、押し間違えても戻せる。
+function renderAltChips(container, alts, pickFn) {
+  if (!container) return;
+  const list = (alts || []).map(a => String(a || '').trim()).filter(Boolean);
+  if (!list.length) { container.innerHTML = ''; return; }
+  container.innerHTML = `<span class="word-alt-label">${escapeHtml(t('label-word-alts'))}</span>`
+    + list.map(a =>
+      `<button type="button" class="word-alt-chip" data-alt="${escapeHtml(a)}" onclick="${pickFn}(this)">${escapeHtml(a)}</button>`
+    ).join('');
+}
+
+// 候補と入力欄を入れ替える。消さずに差し替えるので、元の語も候補として残る。
+function swapAltInto(input, btn) {
+  const picked = btn.dataset.alt || '';
+  const previous = input.value.trim();
+  input.value = picked;
+  btn.dataset.alt = previous;
+  btn.textContent = previous;
+  if (!previous) btn.remove();
+}
+
+function pickWordAlt(btn) {
+  const row = btn.closest('.word-row');
+  if (row) swapAltInto(row.querySelector('.word-en'), btn);
+}
+
+function pickVocabAlt(btn) {
+  swapAltInto(document.getElementById('v-en'), btn);
 }
 
 const _lastLookupValue = new WeakMap();
@@ -1175,7 +1284,10 @@ async function autoLookupOnBlur(input, direction) {
     const res = await callAI(buildVocabLookupPrompt(word, direction, contextJp), VOCAB_LOOKUP_SCHEMA);
     const data = JSON.parse(res);
     if (!targetInput.value.trim()) targetInput.value = data.translation || '';
-    if (data.note && !noteEl.value.trim()) noteEl.value = data.note;
+    // 自分で書いたメモは絶対に上書きしない
+    if (!noteEl.value.trim()) noteEl.value = composeWordNote(data);
+    // 候補は日本語→英語のときだけ意味がある（英語欄に差し込むため）
+    if (direction === 'jp2en') renderAltChips(row.querySelector('.word-ai-alts'), data.alternatives, 'pickWordAlt');
   } catch (e) {
     showToast(t('error-vocab-lookup') + e.message);
     targetInput.value = original;
@@ -1259,6 +1371,22 @@ const DETAILED_FEEDBACK_SCHEMA = {
         required: ['word', 'reason'],
       },
     },
+    // 単語帳に入れる候補。訳と例文を必ず持たせる。corrections の中に入れると
+    // Worker の normalizeSchema が全プロパティを required にするため、文法や
+    // 表現の添削にも例文が必須になって無駄が出る。だから独立した配列にする。
+    new_vocab: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          en:         { type: 'string' },
+          jp:         { type: 'string' },
+          example_en: { type: 'string' },
+          example_jp: { type: 'string' },
+        },
+        required: ['en', 'jp', 'example_en', 'example_jp'],
+      },
+    },
   },
   required: ['good_points', 'categories'],
 };
@@ -1318,7 +1446,9 @@ Fill in the JSON fields as follows:
 - "vocab_usage": if the student looked up vocabulary, one short comment on whether they used those words correctly; otherwise an empty string.
 - "unused_words": ONLY the looked-up words that do NOT appear in your corrected version of the diary. For each, give "word" (the English word from the list) and "reason" — one short sentence on why it does not fit here (too formal for this context, a different word is more natural, the sentence does not call for it, ...). Natural English always comes first, so a word that cannot be used naturally belongs in this list rather than being forced in. Empty array if every looked-up word was used, or if the student looked none up.
 
-Be encouraging and specific. Write "good_points", every "summary", every "explanation", every "reason", and "vocab_usage" in ${t('feedback-lang')}.`;
+- "new_vocab": 0-5 words or phrases from your corrected version that the student did NOT manage to use themselves and that are worth learning. For each, give "en" (the form as it appears in the correction), "jp" (a short translation), "example_en" (one short sentence using it, max 12 words) and "example_jp" (the translation of that sentence). All four are required for every item — omit the item entirely rather than leaving a field empty. Do not list words the student already used correctly. Empty array if there is nothing worth adding.
+
+Be encouraging and specific. Write "good_points", every "summary", every "explanation", every "reason", "vocab_usage", and every "jp" / "example_jp" in ${t('feedback-lang')}.`;
 }
 
 // 待っている間の仮表示。読み込み中だと一目で分かる灰色の帯。
@@ -1483,6 +1613,9 @@ function runDetailedFeedback() {
       categories:   data.categories   || [],
       vocab_usage:  data.vocab_usage  || '',
       unused_words: data.unused_words || [],
+      // ここは明示列挙。足し忘れると保存時に落ちて、履歴から開いたときに
+      // 「単語帳に入れる」ボタンが消える。
+      new_vocab:    data.new_vocab    || [],
       // 速い添削が返したハイライト位置をここに同居させる。feedback は jsonb なので
       // 列を増やさずに済み、履歴から開き直したときも同じ場所を光らせられる。
       used_words:   window._usedWords || [],
@@ -1549,7 +1682,43 @@ function renderFeedback(data, feedbackElId = 'ai-feedback-text') {
       + unused.map(u => `<li><b>${escapeHtml(u.word)}</b> — ${escapeHtml(u.reason)}</li>`).join('')
       + '</ul></div>';
   }
+  // 添削に出てきた語を、押した分だけ単語帳に入れる。値はdata属性に持たせる。
+  // グローバル配列を介さないので、STEP5と履歴詳細で同じHTMLがそのまま効く。
+  const newVocab = (data.new_vocab || []).filter(v => v && v.en && v.jp);
+  if (newVocab.length) {
+    html += `<div class="fb-section"><div class="fb-head">${t('fb-new-vocab')}</div><ul class="fb-vocab-list">`
+      + newVocab.map(v => `<li class="fb-vocab-item">
+          <div class="fb-vocab-main">
+            <div class="fb-vocab-word"><b>${escapeHtml(v.en)}</b> — ${escapeHtml(v.jp)}</div>
+            ${v.example_en ? `<div class="fb-vocab-ex">${escapeHtml(v.example_en)}</div>` : ''}
+            ${v.example_jp ? `<div class="fb-vocab-ex-jp">${escapeHtml(v.example_jp)}</div>` : ''}
+          </div>
+          <button type="button" class="btn btn-sm fb-vocab-add"
+            data-en="${escapeHtml(v.en)}" data-jp="${escapeHtml(v.jp)}"
+            data-ex-en="${escapeHtml(v.example_en || '')}" data-ex-jp="${escapeHtml(v.example_jp || '')}"
+            onclick="addVocabFromFeedback(this)">${escapeHtml(t('btn-fb-vocab-add'))}</button>
+        </li>`).join('')
+      + '</ul></div>';
+  }
   el.innerHTML = html;
+}
+
+// フィードバックの語を1件だけ単語帳に入れる。重複判定・写真の後追い・
+// クイズの無効化は addVocabBatch が面倒を見るので、そのまま呼ぶ。
+async function addVocabFromFeedback(btn) {
+  if (btn.disabled) return;
+  const en = btn.dataset.en || '', jp = btn.dataset.jp || '';
+  if (!en || !jp) return;
+  // 訳は jp 列に入るので、メモ欄には例文だけを残す
+  const note = composeWordNote({ example_en: btn.dataset.exEn, example_jp: btn.dataset.exJp });
+
+  btn.disabled = true;
+  const added = await addVocabBatch([{ en, jp, note }]);
+  // 押したのに何も起きていないように見えるのを防ぐ。すでにある語でも印は付ける。
+  btn.textContent = t('btn-fb-vocab-added');
+  showToast(added.length ? t('toast-fb-vocab-added') : t('toast-fb-vocab-dup'),
+    added.length ? 'success' : 'warn');
+  if (added.length) await renderVocab();
 }
 
 // 旧形式（type別フラットリスト）のレンダラー。旧エントリの表示用に維持。
@@ -1989,13 +2158,10 @@ async function saveDiaryInner() {
     if (wordJp && wordEn) newWords.push({ jp: wordJp, en: wordEn, note: wordNote });
   });
 
-  (window._lastFeedback?.categories || []).forEach(cat => {
-    if (cat.category !== 'vocabulary') return;
-    (cat.corrections || []).forEach(c => {
-      if (c.jp && c.after) newWords.push({ jp: c.jp, en: c.after, note: c.explanation || '' });
-    });
-  });
-
+  // 添削に出てきた語は、フィードバックの「単語帳に入れる」で押した語だけが入る。
+  // 以前はここで語彙カテゴリの添削を全部入れていたが、画面に何も出ないため
+  // 「いつ何が増えたのか分からない」状態だった。上の .word-row は自分で打った
+  // 語なので、そのまま自動で入れてよい。
   const prevStreak = computeStreaks(entriesMeta).current;
   const prevStats = (typeof computeProgressStats === 'function') ? computeProgressStats() : null;
 
@@ -2435,6 +2601,8 @@ async function addVocab() {
   document.getElementById('v-en').value = '';
   document.getElementById('v-jp').value = '';
   document.getElementById('v-note').value = '';
+  // 候補を残すと、次に足す語の候補として誤解される
+  document.getElementById('v-alts').innerHTML = '';
   invalidateQuiz();
   await renderVocab();
   queueVocabPhotos([{ en }]);

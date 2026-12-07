@@ -553,6 +553,58 @@ test('解放レベルは既存の節目とぶつからない', () => {
   }
 });
 
+// ── AIの単語検索とフィードバックの語 ──────────────────────────────────────
+
+test('メモは注意・例文・訳の順に並ぶ', () => {
+  const composeWordNote = get('composeWordNote');
+  assert.equal(
+    composeWordNote({ note: 'casual', example_en: 'I got it.', example_jp: 'できた。' }),
+    'casual\nI got it.\nできた。');
+});
+
+test('空の項目は行として残さない', () => {
+  const composeWordNote = get('composeWordNote');
+  // Worker の normalizeSchema が全プロパティを required にするため、
+  // AIは空文字を返してくる。空行だけのメモを作らせない。
+  assert.equal(composeWordNote({ note: '', example_en: 'I got it.', example_jp: '' }), 'I got it.');
+  assert.equal(composeWordNote({}), '');
+  assert.equal(composeWordNote({ note: '  ', example_en: '  ' }), '');
+});
+
+test('単語検索のスキーマが言い換えと例文を要求する', () => {
+  const props = get('VOCAB_LOOKUP_SCHEMA').properties;
+  for (const key of ['translation', 'alternatives', 'example_en', 'example_jp', 'note']) {
+    assert.ok(props[key], `${key} が無い`);
+  }
+  assert.equal(props.alternatives.type, 'array');
+});
+
+test('フィードバックの new_vocab は訳と例文を必須にする', () => {
+  const item = get('DETAILED_FEEDBACK_SCHEMA').properties.new_vocab.items;
+  eq(item.required, ['en', 'jp', 'example_en', 'example_jp']);
+});
+
+test('new_vocab は corrections の中に入れない', () => {
+  // corrections に入れると、Worker が全プロパティを required にする都合で
+  // 文法・表現の添削にも例文が必須になり、無駄な出力が増える。
+  const correction = get('DETAILED_FEEDBACK_SCHEMA')
+    .properties.categories.items.properties.corrections.items.properties;
+  assert.ok(!correction.example_en, 'corrections に例文が混ざっている');
+});
+
+test('添削プロンプトが「自分では使えていなかった語」に絞る', () => {
+  const p = get('buildDetailedFeedbackPrompt')('日本語', 'en1', [], 'en2', []);
+  assert.ok(/new_vocab/.test(p));
+  assert.ok(/did NOT manage to use/.test(p), '条件の指示が入っていない');
+});
+
+test('単語検索のプロンプトが候補を無理に埋めさせない', () => {
+  const p = get('buildVocabLookupPrompt')('コツ', 'jp2en', '日記の文');
+  assert.ok(/0-3 OTHER ways/.test(p));
+  assert.ok(/rather than padding/.test(p), '埋め合わせを禁じていない');
+  assert.ok(/日記の文/.test(p), '文脈が渡っていない');
+});
+
 // ── 実行 ──────────────────────────────────────────────────────────────────
 let failed = 0;
 for (const [name, fn] of tests) {

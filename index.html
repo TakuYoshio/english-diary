@@ -484,7 +484,12 @@
         <input type="text" id="v-en" data-i18n-aria="aria-vocab-en" class="input" placeholder="English" />
         <input type="text" id="v-jp" data-i18n-aria="ph-v-jp" class="input" data-i18n-placeholder="ph-v-jp" placeholder="日本語" />
         <textarea id="v-note" rows="2" data-i18n-aria="ph-v-note" class="input" data-i18n-placeholder="ph-v-note" placeholder="メモ（任意）"></textarea>
-        <button class="btn btn-primary" onclick="addVocab()" data-i18n="btn-vocab-add">追加</button>
+        <!-- 片方だけ入れて押せば、AIが残りと例文を埋める -->
+        <div class="vocab-add-actions">
+          <button class="btn btn-sm" id="v-lookup-btn" onclick="lookupVocabFromForm()" data-i18n="btn-vocab-lookup">AIで調べる</button>
+          <button class="btn btn-primary" onclick="addVocab()" data-i18n="btn-vocab-add">追加</button>
+        </div>
+        <div id="v-alts" class="word-ai-alts"></div>
       </div>
       <input type="text" id="vocab-search" data-i18n-aria="aria-vocab-search" class="input" data-i18n-placeholder="ph-vocab-search" placeholder="単語を検索…" oninput="onVocabSearchInput(this.value)" style="margin-bottom:12px" />
       <!-- 記憶の育ち具合のサマリー（🌸🌷🌿🌱 と苦手単語数）。renderVocabGarden() が埋める -->

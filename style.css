@@ -397,9 +397,26 @@ body {
 }
 .word-row .input { flex: 1; min-width: 100px; }
 .word-row .word-note {
-  resize: vertical; min-height: 44px;
+  /* AIが入れる「注意・例文(英)・例文(日)」の3行が隠れない高さ。
+     JSで広げる手もあるが、STEP3が非表示のあいだは高さが測れず効かない。 */
+  resize: vertical; min-height: 80px;
 }
 .arrow { color: var(--text-faint); font-size: 16px; flex-shrink: 0; }
+/* AIが出した言い換え候補。押すと英語欄と入れ替わる。 */
+.word-ai-alts { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.word-ai-alts:empty { display: none; }
+.word-alt-label { font-size: 12px; color: var(--text-faint); }
+.word-alt-chip {
+  background: var(--accent-light);
+  color: var(--accent-mid);
+  border: 1px solid transparent;
+  border-radius: 20px;
+  padding: 3px 11px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.word-alt-chip:hover { border-color: var(--accent); }
 .word-hints { margin-bottom: 12px; }
 .word-hint-item {
   display: inline-block;
@@ -829,10 +846,13 @@ body {
 /* メモは複数行書けるので、追加行の中で自分の行を使う。
    モバイルでは元々 flex-wrap で折り返している。 */
 .vocab-add-row textarea.input {
-  flex: 1 1 100%; min-height: 46px; resize: vertical;
+  flex: 1 1 100%; min-height: 80px; resize: vertical;
 }
 .vocab-count { font-size: 12px; color: var(--text-faint); margin-bottom: 10px; }
 .vocab-add-toggle { width: 100%; margin-bottom: 1rem; }
+/* 「AIで調べる」と「追加」を1行に並べる。メモ欄が全幅を取るので自分の行になる。 */
+.vocab-add-actions { display: flex; gap: 7px; flex: 1 1 100%; }
+.vocab-add-actions .btn { flex: 1; }
 
 /* 1語1行に収める。以前は8要素を横一列に並べていて、iPhone幅では
    入りきらず2段に折り返し、1語が縦に間延びしていた。
@@ -1231,6 +1251,30 @@ body {
 .fb-head { font-size: 13px; font-weight: 600; margin-bottom: 3px; }
 .fb-list { padding-left: 1.3em; }
 .fb-list li { font-size: 14px; line-height: 1.7; }
+
+/* 添削に出てきた語を単語帳に入れる節。例文まで出すので行が高くなるため、
+   箇条書きではなく1語ずつのカードにする。 */
+/* 親の .ai-text は添削文のために white-space: pre-wrap なので、ここで戻す。
+   戻さないとテンプレート文字列の改行と字下げがそのまま余白になる。 */
+.fb-vocab-list { list-style: none; padding: 0; margin: 4px 0 0; display: grid; gap: 8px; white-space: normal; }
+/* 狭い画面では縦に積む。横並びにすると語と例文の幅が足りず、
+   「bump into」のような短い語まで途中で折り返してしまう。 */
+.fb-vocab-item {
+  display: flex; flex-direction: column; gap: 7px;
+  /* 置かれる .ai-box も --surface2 なので、面を白くして枠で区切る */
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 9px 11px;
+}
+.fb-vocab-main { min-width: 0; }
+@media (min-width: 480px) {
+  .fb-vocab-item { flex-direction: row; align-items: flex-start; justify-content: space-between; gap: 10px; }
+}
+.fb-vocab-word { font-size: 14px; line-height: 1.5; }
+.fb-vocab-ex, .fb-vocab-ex-jp { line-height: 1.5; }
+.fb-vocab-ex { font-size: 13px; color: var(--text-muted); margin-top: 3px; }
+.fb-vocab-ex-jp { font-size: 12px; color: var(--text-faint); }
+.fb-vocab-add { flex-shrink: 0; white-space: nowrap; align-self: flex-end; }
+.fb-vocab-add:disabled { opacity: .6; cursor: default; }
 
 /* ── PRONUNCIATION TIPS ── */
 .pron-tips { margin-top: 10px; background: var(--surface2); border-radius: var(--radius-sm); padding: 10px 12px; }
