@@ -60,7 +60,7 @@
     ],
     profiles: [
       { user_id: 'u1', onboarding_completed: true, skill_focus: ['grammar'],
-        shadowing_level: 'easy', auto_vocab_lookup: false },
+        shadowing_level: 'easy', auto_vocab_lookup: false, plan: 'free' },
     ],
   };
 
@@ -75,7 +75,7 @@
     vocab: ['id', 'user_id', 'created_at', 'en', 'jp', 'note', 'correct', 'wrong',
       'image_url', 'image_credit', 'srs_stage', 'next_review_at', 'last_reviewed_at'],
     profiles: ['user_id', 'onboarding_completed', 'skill_focus', 'shadowing_level',
-      'auto_vocab_lookup', 'created_at', 'updated_at'],
+      'auto_vocab_lookup', 'plan', 'created_at', 'updated_at'],
     solo_sessions: ['id', 'user_id', 'created_at', 'date', 'mode', 'topic_pack',
       'planned_minutes', 'spoken_seconds', 'word_count', 'input_method', 'prompts_used',
       'transcript', 'report', 'report_status'],

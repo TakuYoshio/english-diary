@@ -11,6 +11,8 @@ let aiReply = '{}';
 let aiStatus = 200;
 let aiStopReason = 'end_turn';
 let authOk = true;
+let userPlanValue = 'standard';   // 既定は有料。安いtierの検査は無料でも通る
+let planStatus = 200;             // profiles の読み取りを失敗させたいとき用
 
 // Iconifyの応答。実物と同じ形にしてある（実機で確認済み）。
 // 素の検索は同じ絵の変種を大量に返すので、Worker側で絞れることを確かめる。
@@ -43,6 +45,11 @@ globalThis.fetch = async (url, init) => {
     return authOk
       ? new Response(JSON.stringify({ id: 'user-1', email: 'a@b.c' }), { status: 200 })
       : new Response('no', { status: 401 });
+  }
+  if (u.includes('/rest/v1/profiles')) {
+    return planStatus === 200
+      ? new Response(JSON.stringify([{ plan: userPlanValue }]), { status: 200 })
+      : new Response('no', { status: planStatus });
   }
   if (u.includes('api.iconify.design/search')) {
     const q = decodeURIComponent(new URL(u).searchParams.get('query') || '');
@@ -238,10 +245,91 @@ test('1分あたりのバースト上限を超えると403', async () => {
 test('1日の上限を超えると403', async () => {
   const env = baseEnv();
   const today = new Date().toISOString().slice(0, 10);
-  env.RATE_LIMIT.store.set(`rl:user-1:${today}`, '80');
+  env.RATE_LIMIT.store.set(`rlf:user-1:${today}`, '60');   // 有料のfastは1日60回
   const res = await post({ prompt: 'x' }, { env });
   assert.equal(res.status, 403);
   assert.equal((await res.json()).error.code, 'DAILY_LIMIT');
+});
+
+// ── プラン別の上限 ────────────────────────────────────────────────────────
+// 原価が tier で75倍違うので、上限も tier ごとに分けてある。
+// 無料は deep が 0 で、これが無料と有料の線そのもの。
+
+test('無料プランは日本語の詳しい解説（deep）を呼べない', async () => {
+  userPlanValue = 'free';
+  const res = await post({ prompt: 'x', tier: 'deep' });
+  userPlanValue = 'standard';
+  assert.equal(res.status, 403);
+  const body = await res.json();
+  assert.equal(body.error.code, 'PLAN_REQUIRED',
+    '「明日また」ではなく「このプランでは使えない」と区別できること');
+});
+
+test('無料プランでも英文の書き直し（fast）は通る', async () => {
+  userPlanValue = 'free';
+  aiCalls = [];
+  const res = await post({ prompt: 'x' });
+  userPlanValue = 'standard';
+  assert.equal(res.status, 200);
+  assert.equal(aiCalls[0].model, 'claude-haiku-5-5');
+});
+
+test('無料のfastにも1日の上限がある', async () => {
+  userPlanValue = 'free';
+  const env = baseEnv();
+  const today = new Date().toISOString().slice(0, 10);
+  env.RATE_LIMIT.store.set(`rlf:user-1:${today}`, '20');
+  const res = await post({ prompt: 'x' }, { env });
+  userPlanValue = 'standard';
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).error.code, 'DAILY_LIMIT');
+});
+
+test('有料プランはdeepを1日5回まで', async () => {
+  const env = baseEnv();
+  const today = new Date().toISOString().slice(0, 10);
+  env.RATE_LIMIT.store.set(`rld:user-1:${today}`, '4');
+  assert.equal((await post({ prompt: 'x', tier: 'deep' }, { env })).status, 200, '5回目は通る');
+  const res = await post({ prompt: 'x', tier: 'deep' }, { env });
+  assert.equal(res.status, 403, '6回目は止まる');
+  assert.equal((await res.json()).error.code, 'DAILY_LIMIT');
+});
+
+test('fastとdeepのカウンタは別', async () => {
+  const env = baseEnv();
+  const today = new Date().toISOString().slice(0, 10);
+  env.RATE_LIMIT.store.set(`rld:user-1:${today}`, '5');   // deepは使い切り
+  assert.equal((await post({ prompt: 'x' }, { env })).status, 200,
+    'deepを使い切ってもfastは通る');
+});
+
+test('プランを変えてもその日の枠は増えない（同じカウンタを使う）', async () => {
+  const env = baseEnv();
+  const today = new Date().toISOString().slice(0, 10);
+  userPlanValue = 'free';
+  await post({ prompt: 'x' }, { env });
+  userPlanValue = 'standard';
+  assert.equal(env.RATE_LIMIT.store.get(`rlf:user-1:${today}`), '1',
+    '無料で使った分が有料に持ち越される');
+});
+
+test('profilesが読めないときは無料として扱い、結果を覚えない', async () => {
+  const env = baseEnv();
+  planStatus = 500;
+  const res = await post({ prompt: 'x', tier: 'deep' }, { env });
+  assert.equal(res.status, 403, '読めなければ安全側（無料）に倒す');
+  assert.equal(env.RATE_LIMIT.store.get('plan:user-1'), undefined,
+    '一時的な失敗を覚えると、課金している人が解説を使えない時間ができる');
+  planStatus = 200;
+  assert.equal((await post({ prompt: 'x', tier: 'deep' }, { env })).status, 200,
+    '次の呼び出しでは読み直して有料に戻る');
+});
+
+test('知らないplanの値は無料に倒す', async () => {
+  userPlanValue = 'premium_unlimited';
+  const res = await post({ prompt: 'x', tier: 'deep' });
+  userPlanValue = 'standard';
+  assert.equal(res.status, 403);
 });
 
 test('KV未バインドでも動く（制限なしで素通し）', async () => {
@@ -347,13 +435,15 @@ test('言い換えても見つからなければ空で返す（落ちない）',
   aiReply = '{}';
 });
 
-test('アイコン検索はAIの1日80回を消費しない', async () => {
+test('アイコン検索はAIの枠を消費しない', async () => {
   resetIcons();
   const env = baseEnv();
   const today = new Date().toISOString().slice(0, 10);
   await post({ action: 'photo', words: ['commute'] }, { env });
-  assert.equal(env.RATE_LIMIT.store.get(`rl:user-1:${today}`), undefined,
-    'AI用のカウンタ(rl:)が増えている');
+  assert.equal(env.RATE_LIMIT.store.get(`rlf:user-1:${today}`), undefined,
+    'AI(fast)用のカウンタが増えている');
+  assert.equal(env.RATE_LIMIT.store.get(`rld:user-1:${today}`), undefined,
+    'AI(deep)用のカウンタが増えている');
   assert.equal(env.RATE_LIMIT.store.get(`rlp:user-1:${today}`), '1');
 });
 
@@ -361,7 +451,8 @@ test('AIの1日上限に達していてもアイコンは引ける', async () =>
   resetIcons();
   const env = baseEnv();
   const today = new Date().toISOString().slice(0, 10);
-  env.RATE_LIMIT.store.set(`rl:user-1:${today}`, '80');
+  env.RATE_LIMIT.store.set(`rlf:user-1:${today}`, '60');
+  env.RATE_LIMIT.store.set(`rld:user-1:${today}`, '5');
   assert.equal((await post({ action: 'photo', words: ['commute'] }, { env })).status, 200);
 });
 

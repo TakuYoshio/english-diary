@@ -83,6 +83,7 @@ create table if not exists public.profiles (
   skill_focus          text[] not null default '{}'::text[],
   shadowing_level      text not null default 'normal',
   auto_vocab_lookup    boolean not null default false,
+  plan                 text not null default 'free',
   created_at           timestamptz not null default now(),
   updated_at           timestamptz not null default now()
 );
@@ -93,6 +94,16 @@ alter table public.profiles add column if not exists shadowing_level text not nu
 alter table public.profiles add column if not exists auto_vocab_lookup boolean not null default false;
 alter table public.profiles add column if not exists created_at timestamptz not null default now();
 alter table public.profiles add column if not exists updated_at timestamptz not null default now();
+-- 課金プラン。'free' か 'standard'。
+-- Worker がこれを読んで、日本語の詳しい解説（Sonnet）を使わせるかを決める。
+-- 無料は書き直し（Haiku）だけなので、原価は1人あたり月$0.01に満たない。
+alter table public.profiles add column if not exists plan text not null default 'free';
+
+-- ⚠ 既存のアカウントは上の既定値で 'free' になる。
+-- いま使っているアカウントは、これを流したあと日本語の詳しい解説が
+-- 出なくなるので、自分のアカウントを 'standard' に上げること。
+-- （課金の仕組みが入るまでの暫定。1行だけ外して流す）
+-- update public.profiles set plan = 'standard' where user_id = auth.uid();
 
 
 -- ════════════════════════════════════════════════════════════

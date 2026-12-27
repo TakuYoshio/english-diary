@@ -28,9 +28,30 @@ const DEFAULT_OUTPUT_TOKENS = 2048;
 // Workerが待ち続け、利用枠と実費だけを無駄に消費する。
 const AI_TIMEOUT_MS = 45000;
 
-// 1ユーザーあたり（Gemini無料枠を1人で使い切れないようにする）
-const DAILY_LIMIT = 80;
-const BURST_LIMIT = 10;             // 直近1分あたり
+// 1ユーザーあたりの上限。
+// 原価が tier で75倍違う（fast=Haiku 約$0.0002 / deep=Sonnet 約$0.015〜$0.021）ので、
+// 上限も tier ごとに分ける。1本の上限だと、安い呼び出しに引きずられて
+// 高いほうが無防備になる（以前は両方まとめて1日80回で、上限いっぱい使われると
+// 1人あたり月$36になった）。
+//
+// 無料プランは deep を 0 にする。これが無料と有料の線で、
+// 「正しい英文は返るが、なぜそうなるかの日本語解説は有料」という切り分けになる。
+// カウンタのキーは tier ごとに共通にする（プランを変えても枠が増えない）。
+const PLAN_LIMITS = {
+  free: {
+    fast: { day: 'rlf', min: 'rlfm', daily: 20, burst: 10 },
+    deep: { day: 'rld', min: 'rldm', daily: 0,  burst: 0  },
+  },
+  standard: {
+    fast: { day: 'rlf', min: 'rlfm', daily: 60, burst: 10 },
+    deep: { day: 'rld', min: 'rldm', daily: 5,  burst: 5  },
+  },
+};
+const PLANS = new Set(Object.keys(PLAN_LIMITS));
+const DEFAULT_PLAN = 'free';
+// プランの読み取り結果をKVに置く期間。長くすると課金直後に有料機能が
+// 使えない時間が延びるので短くする。
+const PLAN_CACHE_TTL = 60;
 
 // 単語カードのアイコン検索（Iconify。APIキー不要）。
 // 語ごとにKVへ長期キャッシュするので、同じ語で外に出るのは1回だけ。
@@ -60,8 +81,7 @@ const ICON_LICENSES_OK = new Set([
 ]);
 
 // レート制限のカウンタはAI用と写真用で分ける。写真検索はAIではないので、
-// Geminiを守るための1日80回を食わせてはいけない。
-const AI_LIMITS    = { day: 'rl',  min: 'rlm',  daily: DAILY_LIMIT,       burst: BURST_LIMIT };
+// AIの枠を食わせてはいけない。
 const PHOTO_LIMITS = { day: 'rlp', min: 'rlpm', daily: PHOTO_DAILY_LIMIT, burst: PHOTO_BURST_LIMIT };
 
 function corsHeaders(origin, allowedOrigins) {
@@ -108,7 +128,8 @@ async function authenticate(request, env) {
   if (!res.ok) return null;
   try {
     const user = await res.json();
-    return user && user.id ? user : null;
+    // token も返す。プランは profiles をRLS越しに本人として読むので要る。
+    return user && user.id ? { ...user, token } : null;
   } catch {
     return null;
   }
@@ -118,7 +139,8 @@ async function authenticate(request, env) {
 // KVは結果整合なので厳密なカウントにはならないが、「1人が無料枠を
 // 使い切るのを防ぐ」用途には十分。RATE_LIMITがバインドされていない場合は
 // 制限なしで動作する（ローカル検証や移行中に止まらないようにするため）。
-async function checkRateLimit(env, userId, limits = AI_LIMITS) {
+// limits は呼び出し側が必ず渡す（プランと tier で変わるので既定値を持たせない）。
+async function checkRateLimit(env, userId, limits) {
   if (!env.RATE_LIMIT) return { ok: true };
 
   const now = new Date();
@@ -132,6 +154,9 @@ async function checkRateLimit(env, userId, limits = AI_LIMITS) {
   const day = Number(dayRaw) || 0;
   const min = Number(minRaw) || 0;
 
+  // 枠が0なのは「使い切った」のではなく「そのプランでは使えない」。
+  // 同じ DAILY_LIMIT で返すと、クライアントが「明日また」と案内してしまう。
+  if (limits.daily <= 0) return { ok: false, reason: 'PLAN_REQUIRED', limit: 0 };
   if (day >= limits.daily) return { ok: false, reason: 'DAILY_LIMIT', limit: limits.daily };
   if (min >= limits.burst) return { ok: false, reason: 'BURST_LIMIT', limit: limits.burst };
 
@@ -140,6 +165,35 @@ async function checkRateLimit(env, userId, limits = AI_LIMITS) {
     env.RATE_LIMIT.put(minKey, String(min + 1), { expirationTtl: 120 }),
   ]);
   return { ok: true, used: day + 1, limit: limits.daily };
+}
+
+// 利用者のプラン。profiles.plan をRLS越しに本人のトークンで読む。
+// 毎回Supabaseへ往復すると添削の待ち時間が伸びるので、KVに短く置く。
+//
+// 読めなかったときは無料として扱うが、**その結果はキャッシュしない**。
+// 一時的な失敗を60秒固定すると、課金している人が解説を使えなくなる。
+async function userPlan(env, userId, token) {
+  const key = `plan:${userId}`;
+  if (env.RATE_LIMIT) {
+    const hit = await env.RATE_LIMIT.get(key);
+    if (hit && PLANS.has(hit)) return hit;
+  }
+
+  let plan = null;
+  try {
+    const res = await fetch(`${env.SUPABASE_URL}/rest/v1/profiles?select=plan&limit=1`, {
+      headers: { Authorization: `Bearer ${token}`, apikey: env.SUPABASE_ANON_KEY },
+    });
+    if (res.ok) {
+      const rows = await res.json();
+      const v = Array.isArray(rows) && rows[0] ? rows[0].plan : null;
+      plan = PLANS.has(v) ? v : DEFAULT_PLAN;
+    }
+  } catch { /* 読めなければ下で既定に落とす */ }
+
+  if (plan === null) return DEFAULT_PLAN;       // 失敗。覚えずに次回また読む
+  if (env.RATE_LIMIT) await env.RATE_LIMIT.put(key, plan, { expirationTtl: PLAN_CACHE_TTL });
+  return plan;
 }
 
 // ── アイコン検索（Iconify） ───────────────────────────────────────────────
@@ -454,7 +508,13 @@ export default {
       return fail('Invalid JSON body', 400, cors);
     }
 
-    const limits = payload && PHOTO_ACTIONS.has(payload.action) ? PHOTO_LIMITS : AI_LIMITS;
+    let limits;
+    if (payload && PHOTO_ACTIONS.has(payload.action)) {
+      limits = PHOTO_LIMITS;
+    } else {
+      const plan = await userPlan(env, user.id, user.token);
+      limits = PLAN_LIMITS[plan][tierOf(payload && payload.tier)];
+    }
     const rate = await checkRateLimit(env, user.id, limits);
     if (!rate.ok) {
       // 429で返すとクライアント側の再試行処理が2.5秒後にもう一度投げてしまうため、
